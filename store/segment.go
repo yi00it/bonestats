@@ -356,6 +356,9 @@ func (sd *segData) decode(name string, put func(i int, v int64, null bool)) erro
 	if name[0] == 'e' {
 		n = sd.events
 	}
+	if sd.gone[name] {
+		return fmt.Errorf("segment: %s was already unpacked", name)
+	}
 	blob, ok := sd.blobs[name]
 	if !ok {
 		for i := range n {
@@ -399,7 +402,22 @@ func (sd *segData) decode(name string, put func(i int, v int64, null bool)) erro
 	if err != nil {
 		return fmt.Errorf("segment: %s: %w", name, err)
 	}
+	sd.drop(name)
 	return nil
+}
+
+// drop forgets an unpacked blob of a segment that serves queries only.
+func (sd *segData) drop(name string) {
+	b, ok := sd.blobs[name]
+	if !sd.once || !ok {
+		return
+	}
+	if sd.gone == nil {
+		sd.gone = map[string]bool{}
+	}
+	sd.gone[name] = true
+	delete(sd.blobs, name)
+	sd.size -= int64(len(b))
 }
 
 // segData is a stored segment: its columns are unpacked when first used.
@@ -415,6 +433,12 @@ type segData struct {
 	money []float64          // for queries: e.revenue, NaN = none
 	dicts map[string][]string
 	size  int64 // bytes of blobs and query columns
+
+	// once drops each blob when it is unpacked, for segments that only
+	// serve queries, which keep what they unpack: a cached month would
+	// otherwise hold each column twice. gone are the blobs dropped.
+	once bool
+	gone map[string]bool
 }
 
 func newSegData(visits, events int, blobs map[string][]byte) *segData {
@@ -572,6 +596,9 @@ func (sd *segData) dict(column string) ([]string, error) {
 		return d, nil
 	}
 	var list []string
+	if sd.gone[name] {
+		return nil, fmt.Errorf("segment: %s was already unpacked", name)
+	}
 	if blob, ok := sd.blobs[name]; ok {
 		raw, err := inflate(blob)
 		if err != nil {
@@ -593,6 +620,7 @@ func (sd *segData) dict(column string) ([]string, error) {
 		}
 	}
 	sd.dicts[name] = list
+	sd.drop(name)
 	for _, s := range list {
 		sd.size += int64(len(s)) + 16
 	}

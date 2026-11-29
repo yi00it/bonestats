@@ -101,6 +101,7 @@ func (p coldPart) data(ctx context.Context, s *Store) (*segData, error) {
 	if len(sd.blobs) == 0 && p.sg.visits > 0 {
 		return nil, fmt.Errorf("segment %d has no columns", p.id)
 	}
+	sd.once = true // queries keep what they unpack
 	s.cache.put(p.id, sd)
 	return sd, nil
 }
