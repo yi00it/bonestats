@@ -9,6 +9,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,46 +19,60 @@ import (
 // with floats rounded so that sums added in another order compare equal.
 func report(t *testing.T, s *Store, q Query, funnel Funnel) map[string]string {
 	t.Helper()
-	ctx := context.Background()
+	return reportIn(t, context.Background(), s, q, funnel, false)
+}
+
+// reportIn runs report's queries in ctx, all at once if together, as the
+// dashboard does.
+func reportIn(t *testing.T, ctx context.Context, s *Store, q Query, funnel Funnel, together bool) map[string]string {
+	t.Helper()
 	out := map[string]string{}
-	put := func(name string, v any, err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	put := func(name string, f func() (any, error)) {
+		run := func() {
+			v, err := f()
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+				failed.Store(true)
+				return
+			}
+			b, _ := json.Marshal(v)
+			var x any
+			json.Unmarshal(b, &x)
+			b, _ = json.Marshal(roundAll(x))
+			mu.Lock()
+			out[name] = string(b)
+			mu.Unlock()
 		}
-		b, _ := json.Marshal(v)
-		var x any
-		json.Unmarshal(b, &x)
-		b, _ = json.Marshal(roundAll(x))
-		out[name] = string(b)
+		if together {
+			wg.Go(run)
+		} else {
+			run()
+		}
 	}
-	sum, err := s.Summary(ctx, q)
-	put("summary", sum, err)
+	put("summary", func() (any, error) { return s.Summary(ctx, q) })
 	for _, iv := range []Interval{Hour, Day} {
-		ts, err := s.Timeseries(ctx, q, iv)
-		put("timeseries "+string(iv), ts, err)
+		put("timeseries "+string(iv), func() (any, error) { return s.Timeseries(ctx, q, iv) })
 	}
 	for _, d := range Dimensions {
 		if d.Key == "goal" {
 			continue
 		}
-		rows, err := s.Breakdown(ctx, q, d.Key, 50)
-		put("breakdown "+d.Key, rows, err)
+		put("breakdown "+d.Key, func() (any, error) { return s.Breakdown(ctx, q, d.Key, 50) })
 	}
-	goals, err := s.GoalStats(ctx, q)
-	put("goals", goals, err)
-	events, err := s.CustomEvents(ctx, q, 50)
-	put("events", events, err)
-	keys, err := s.PropKeys(ctx, q)
-	put("prop keys", keys, err)
-	values, err := s.PropValues(ctx, q, "plan", 50)
-	put("prop values", values, err)
-	steps, err := s.FunnelStats(ctx, q, funnel)
-	put("funnel", steps, err)
-	vitals, err := s.VitalsSummary(ctx, q)
-	put("vitals", vitals, err)
-	pages, err := s.VitalsByPage(ctx, q, 10)
-	put("vitals by page", pages, err)
+	put("goals", func() (any, error) { return s.GoalStats(ctx, q) })
+	put("events", func() (any, error) { return s.CustomEvents(ctx, q, 50) })
+	put("prop keys", func() (any, error) { return s.PropKeys(ctx, q) })
+	put("prop values", func() (any, error) { return s.PropValues(ctx, q, "plan", 50) })
+	put("funnel", func() (any, error) { return s.FunnelStats(ctx, q, funnel) })
+	put("vitals", func() (any, error) { return s.VitalsSummary(ctx, q) })
+	put("vitals by page", func() (any, error) { return s.VitalsByPage(ctx, q, 10) })
+	wg.Wait()
+	if failed.Load() {
+		t.FailNow()
+	}
 	return out
 }
 
@@ -198,6 +214,38 @@ func TestSegmentsMatchRows(t *testing.T) {
 		t.Error("nothing memoized")
 	}
 	p.compare(t, "memoized", want)
+
+	// In a pass, every query at once, with a cache that holds one day: the
+	// same results, and each day read once per pass.
+	s.memo = newMemoCache(0)
+	s.cache = newSegCache(1)
+	i := 0
+	for _, r := range p.ranges {
+		for _, f := range p.filters {
+			q := p.query(r, f)
+			before := s.segmentReads.Load()
+			pctx, done, err := s.WithPass(ctx, q.SiteID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := reportIn(t, pctx, s, q, p.funnel, true)
+			done()
+			for name, w := range want[i] {
+				if got[name] != w {
+					t.Errorf("pass: %v to %v, %v: %s\n got %s\nwant %s", r[0].Format("02 15h"), r[1].Format("02 15h"), f, name, got[name], w)
+				}
+			}
+			days, err := s.segments(ctx, s.rdb, q.SiteID, q.From.Unix(), q.To.Unix())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Prop values starts after prop keys, so it may read days again alone.
+			if n := s.segmentReads.Load() - before; n > 2*int64(len(days)) {
+				t.Errorf("pass: %v to %v, %v: %d reads of %d days", r[0].Format("02 15h"), r[1].Format("02 15h"), f, n, len(days))
+			}
+			i++
+		}
+	}
 }
 
 // p75 is the value SQL's cume_dist gives, with ties and any count.

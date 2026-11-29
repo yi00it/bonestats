@@ -18,6 +18,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -39,13 +40,14 @@ const schemaVersion = 9
 // never waits for a connection that slow dashboard queries hold, so they
 // can't hold up incoming beacons.
 type Store struct {
-	db    *sql.DB
-	rdb   *sql.DB
-	cdb   *sql.DB
-	cache *segCache  // segments recently read by queries
-	memo  *memoCache // results of whole segments
-	hot   *hotStore  // the recent visits in memory
-	noHot bool       // tests: read every row with SQL, as before
+	db           *sql.DB
+	rdb          *sql.DB
+	cdb          *sql.DB
+	cache        *segCache    // segments recently read by queries
+	memo         *memoCache   // results of whole segments
+	hot          *hotStore    // the recent visits in memory
+	noHot        bool         // tests: read every row with SQL, as before
+	segmentReads atomic.Int64 // segments read from the database, for tests
 }
 
 // readers is the size of the dashboard's read-only pool, collectReaders

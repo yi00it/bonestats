@@ -110,6 +110,8 @@ func memoEach[P any](s *Store, ctx context.Context, q Query, eventScope bool, ke
 		return err
 	}
 	defer s.cache.trim()
+	w := walk(ctx, parts)
+	defer w.leave()
 	from, to := q.From.Unix(), q.To.Unix()
 	mq := ""
 	if key != "" {
@@ -125,10 +127,11 @@ func memoEach[P any](s *Store, ctx context.Context, q Query, eventScope bool, ke
 			k = memoKey{p.id, mq}
 			if v, ok := s.memo.get(k); ok {
 				merge(v.(P))
+				w.passed(p)
 				continue
 			}
 		}
-		sd, err := p.data(ctx, s)
+		sd, err := w.data(ctx, s, p)
 		if err != nil {
 			return err
 		}
@@ -144,6 +147,7 @@ func memoEach[P any](s *Store, ctx context.Context, q Query, eventScope bool, ke
 			s.memo.put(k, v, size(v)+int64(len(mq))+64)
 		}
 		merge(v)
+		w.passed(p)
 	}
 	return nil
 }

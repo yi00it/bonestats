@@ -346,7 +346,7 @@ func withInflated(b []byte, fn func(raw []byte) error) error {
 // decode calls put with every value of a stored column, in order: v is
 // the value and null tells a NULL of a kindNull column. A column the
 // segment lacks reads as zeros (or NULLs), so columns can be added in later
-// formats.
+// formats. The caller holds the column's lock, not sd.mu.
 func (sd *segData) decode(name string, put func(i int, v int64, null bool)) error {
 	kind, ok := segColumns[name]
 	if !ok {
@@ -356,10 +356,13 @@ func (sd *segData) decode(name string, put func(i int, v int64, null bool)) erro
 	if name[0] == 'e' {
 		n = sd.events
 	}
-	if sd.gone[name] {
+	sd.mu.Lock()
+	gone := sd.gone[name]
+	blob, ok := sd.blobs[name]
+	sd.mu.Unlock()
+	if gone {
 		return fmt.Errorf("segment: %s was already unpacked", name)
 	}
-	blob, ok := sd.blobs[name]
 	if !ok {
 		for i := range n {
 			put(i, 0, kind == kindNull)
@@ -402,11 +405,14 @@ func (sd *segData) decode(name string, put func(i int, v int64, null bool)) erro
 	if err != nil {
 		return fmt.Errorf("segment: %s: %w", name, err)
 	}
+	sd.mu.Lock()
 	sd.drop(name)
+	sd.mu.Unlock()
 	return nil
 }
 
 // drop forgets an unpacked blob of a segment that serves queries only.
+// Called with sd.mu held.
 func (sd *segData) drop(name string) {
 	b, ok := sd.blobs[name]
 	if !sd.once || !ok {
@@ -426,7 +432,10 @@ type segData struct {
 	visits, events int
 	blobs          map[string][]byte
 
+	// mu guards the maps; a column is unpacked holding only its own lock in
+	// colMu, so the queries of a pass unpack a day's columns at once.
 	mu    sync.Mutex
+	colMu map[string]*sync.Mutex
 	cols  map[string][]int64 // as stored: for reading rows back
 	ints  map[string][]int32 // for queries: every column but times and revenue
 	times map[string][]int64 // for queries: v.start and e.ts
@@ -457,19 +466,53 @@ func (sd *segData) bytes() int64 {
 	return sd.size
 }
 
+// lockCol takes the lock of one column and returns its unlock.
+func (sd *segData) lockCol(name string) func() {
+	sd.mu.Lock()
+	m := sd.colMu[name]
+	if m == nil {
+		if sd.colMu == nil {
+			sd.colMu = map[string]*sync.Mutex{}
+		}
+		m = new(sync.Mutex)
+		sd.colMu[name] = m
+	}
+	sd.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+// kept returns what is already unpacked of a column, if anything.
+func kept[T any](sd *segData, m map[string]T, name string) (T, bool) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	v, ok := m[name]
+	return v, ok
+}
+
 // col returns the values of a column; NULLs of kindNull columns are
 // nullValue. A column the segment lacks reads as zeros (or NULLs), so
 // columns can be added in later formats.
 func (sd *segData) col(name string) ([]int64, error) {
-	sd.mu.Lock()
-	defer sd.mu.Unlock()
-	return sd.colLocked(name)
-}
-
-func (sd *segData) colLocked(name string) ([]int64, error) {
-	if v, ok := sd.cols[name]; ok {
+	if v, ok := kept(sd, sd.cols, name); ok {
 		return v, nil
 	}
+	defer sd.lockCol(name)()
+	if v, ok := kept(sd, sd.cols, name); ok {
+		return v, nil
+	}
+	vals, err := sd.int64s(name)
+	if err != nil {
+		return nil, err
+	}
+	sd.mu.Lock()
+	sd.cols[name] = vals
+	sd.mu.Unlock()
+	return vals, nil
+}
+
+// int64s unpacks a column, holding its lock.
+func (sd *segData) int64s(name string) ([]int64, error) {
 	n := sd.visits
 	if strings.HasPrefix(name, "e.") {
 		n = sd.events
@@ -483,7 +526,6 @@ func (sd *segData) colLocked(name string) ([]int64, error) {
 	}); err != nil {
 		return nil, err
 	}
-	sd.cols[name] = vals
 	return vals, nil
 }
 
@@ -493,13 +535,15 @@ const null32 = math.MinInt32
 // int32s returns a column for queries: NULL is null32. The values are
 // unpacked once and kept; those of the rows are not.
 func (sd *segData) int32s(name string) ([]int32, error) {
-	sd.mu.Lock()
-	defer sd.mu.Unlock()
-	if v, ok := sd.ints[name]; ok {
+	if v, ok := kept(sd, sd.ints, name); ok {
 		return v, nil
 	}
 	if name == "v.start" || name == "e.ts" || name == "e.revenue" {
 		return nil, fmt.Errorf("segment: %s is not a 32-bit column", name)
+	}
+	defer sd.lockCol(name)()
+	if v, ok := kept(sd, sd.ints, name); ok {
+		return v, nil
 	}
 	n := sd.visits
 	if strings.HasPrefix(name, "e.") {
@@ -523,49 +567,63 @@ func (sd *segData) int32s(name string) ([]int32, error) {
 	if tooBig {
 		return nil, fmt.Errorf("segment: %s: value %d out of range", name, bad)
 	}
+	sd.mu.Lock()
 	sd.ints[name] = out
 	sd.size += 4 * int64(len(out))
+	sd.mu.Unlock()
 	return out, nil
 }
 
 // timesOf returns v.start or e.ts for queries.
 func (sd *segData) timesOf(name string) ([]int64, error) {
-	sd.mu.Lock()
-	defer sd.mu.Unlock()
-	if v, ok := sd.times[name]; ok {
+	if v, ok := kept(sd, sd.times, name); ok {
 		return v, nil
 	}
-	v, err := sd.colLocked(name)
+	defer sd.lockCol(name)()
+	if v, ok := kept(sd, sd.times, name); ok {
+		return v, nil
+	}
+	v, err := sd.int64s(name)
 	if err != nil {
 		return nil, err
 	}
-	delete(sd.cols, name)
+	sd.mu.Lock()
 	sd.times[name] = v
 	sd.size += 8 * int64(len(v))
+	sd.mu.Unlock()
 	return v, nil
 }
 
 // revenue returns e.revenue for queries.
 func (sd *segData) revenue() ([]float64, error) {
-	sd.mu.Lock()
-	defer sd.mu.Unlock()
-	if sd.money != nil || sd.events == 0 {
-		return sd.money, nil
+	have := func() ([]float64, bool) {
+		sd.mu.Lock()
+		defer sd.mu.Unlock()
+		return sd.money, sd.money != nil || sd.events == 0
 	}
-	v, err := sd.colLocked("e.revenue")
+	if m, ok := have(); ok {
+		return m, nil
+	}
+	defer sd.lockCol("e.revenue")()
+	if m, ok := have(); ok {
+		return m, nil
+	}
+	v, err := sd.int64s("e.revenue")
 	if err != nil {
 		return nil, err
 	}
-	delete(sd.cols, "e.revenue")
-	sd.money = make([]float64, len(v))
+	money := make([]float64, len(v))
 	for i, r := range v {
-		sd.money[i] = math.NaN()
+		money[i] = math.NaN()
 		if r != nullValue {
-			sd.money[i] = math.Float64frombits(uint64(r))
+			money[i] = math.Float64frombits(uint64(r))
 		}
 	}
+	sd.mu.Lock()
+	sd.money = money
 	sd.size += 8 * int64(len(v))
-	return sd.money, nil
+	sd.mu.Unlock()
+	return money, nil
 }
 
 // fitsQueries checks that every query column unpacks.

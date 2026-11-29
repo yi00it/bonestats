@@ -94,6 +94,7 @@ func (p coldPart) data(ctx context.Context, s *Store) (*segData, error) {
 	if sd := s.cache.get(p.id); sd != nil {
 		return sd, nil
 	}
+	s.segmentReads.Add(1)
 	sd, err := segmentData(ctx, s.reader(ctx), p.sg)
 	if err != nil {
 		return nil, err
@@ -465,44 +466,49 @@ func (s *Store) coldEach(ctx context.Context, q Query, eventScope bool, fn func(
 func (s *Store) coldSummary(ctx context.Context, q Query, a *totals) error {
 	from, to := q.From.Unix(), q.To.Unix()
 	size := func(totals) int64 { return 64 }
-	if err := memoEach(s, ctx, q, false, "summary", func(sc *scan) (totals, error) {
-		var t totals
-		visitor, err := sc.sd.int32s("v.visitor")
-		if err != nil {
-			return t, err
-		}
-		pv, _ := sc.sd.int32s("v.pageviews")
-		engaged, err := sc.sd.int32s("v.engaged")
-		if err != nil {
-			return t, err
-		}
-		var seen distinct
-		err = sc.visits(from, to, func(i int) {
-			t.visits++
-			seen.add(0, visitor[i])
-			if pv[i] == 1 {
-				t.bounces++
+	var vt, pt totals
+	err := together(func() error {
+		return memoEach(s, ctx, q, false, "summary", func(sc *scan) (totals, error) {
+			var t totals
+			visitor, err := sc.sd.int32s("v.visitor")
+			if err != nil {
+				return t, err
 			}
-			t.engaged += int64(engaged[i])
-		})
-		t.visitors = seen.counts()[0]
-		return t, err
-	}, func(t totals) { a.add(t) }, size); err != nil {
-		return err
-	}
-	return memoEach(s, ctx, q, true, "pageviews", func(sc *scan) (totals, error) {
-		var t totals
-		name, err := sc.sd.int32s("e.name")
-		if err != nil {
-			return t, err
-		}
-		pageview := dictID(sc.sd, "e.name", "pageview")
-		return t, sc.events(from, to, func(i int, _ int32) {
-			if name[i] == pageview {
-				t.pageviews++
+			pv, _ := sc.sd.int32s("v.pageviews")
+			engaged, err := sc.sd.int32s("v.engaged")
+			if err != nil {
+				return t, err
 			}
-		})
-	}, func(t totals) { a.add(t) }, size)
+			var seen distinct
+			err = sc.visits(from, to, func(i int) {
+				t.visits++
+				seen.add(0, visitor[i])
+				if pv[i] == 1 {
+					t.bounces++
+				}
+				t.engaged += int64(engaged[i])
+			})
+			t.visitors = seen.counts()[0]
+			return t, err
+		}, func(t totals) { vt.add(t) }, size)
+	}, func() error {
+		return memoEach(s, ctx, q, true, "pageviews", func(sc *scan) (totals, error) {
+			var t totals
+			name, err := sc.sd.int32s("e.name")
+			if err != nil {
+				return t, err
+			}
+			pageview := dictID(sc.sd, "e.name", "pageview")
+			return t, sc.events(from, to, func(i int, _ int32) {
+				if name[i] == pageview {
+					t.pageviews++
+				}
+			})
+		}, func(t totals) { pt.add(t) }, size)
+	})
+	a.add(vt)
+	a.add(pt)
+	return err
 }
 
 // dictID is the number of s in a column's dictionary, -1 if absent.
@@ -536,76 +542,84 @@ func (s *Store) coldTimeseries(ctx context.Context, q Query, key string, starts 
 	for i, st := range starts {
 		index[st] = i
 	}
-	merge := func(byStart map[int64]totals) {
-		for st, t := range byStart {
-			if b, ok := index[st]; ok {
-				got[b].add(t)
+	pageviews := make([]totals, len(got)) // the second walk's, added at the end
+	mergeInto := func(got []totals) func(map[int64]totals) {
+		return func(byStart map[int64]totals) {
+			for st, t := range byStart {
+				if b, ok := index[st]; ok {
+					got[b].add(t)
+				}
 			}
 		}
 	}
 	size := func(m map[int64]totals) int64 { return 48 + 80*int64(len(m)) }
-	if err := memoEach(s, ctx, q, false, "series visits "+key, func(sc *scan) (map[int64]totals, error) {
-		out := map[int64]totals{}
-		start, _ := sc.sd.timesOf("v.start")
-		visitor, err := sc.sd.int32s("v.visitor")
-		if err != nil {
-			return nil, err
-		}
-		pv, _ := sc.sd.int32s("v.pageviews")
-		engaged, err := sc.sd.int32s("v.engaged")
-		if err != nil {
-			return nil, err
-		}
-		local := make([]totals, len(starts))
-		var seen distinct
-		err = sc.visits(from, to, func(i int) {
-			b := bucketOf(starts, to, start[i])
-			if b < 0 {
-				return
+	err := together(func() error {
+		return memoEach(s, ctx, q, false, "series visits "+key, func(sc *scan) (map[int64]totals, error) {
+			out := map[int64]totals{}
+			start, _ := sc.sd.timesOf("v.start")
+			visitor, err := sc.sd.int32s("v.visitor")
+			if err != nil {
+				return nil, err
 			}
-			g := &local[b]
-			g.visits++
-			seen.add(int32(b), visitor[i])
-			if pv[i] == 1 {
-				g.bounces++
+			pv, _ := sc.sd.int32s("v.pageviews")
+			engaged, err := sc.sd.int32s("v.engaged")
+			if err != nil {
+				return nil, err
 			}
-			g.engaged += int64(engaged[i])
-		})
-		for b, n := range seen.counts() {
-			local[b].visitors += n
-		}
-		for b, t := range local {
-			if t.visits > 0 {
-				out[starts[b]] = t
+			local := make([]totals, len(starts))
+			var seen distinct
+			err = sc.visits(from, to, func(i int) {
+				b := bucketOf(starts, to, start[i])
+				if b < 0 {
+					return
+				}
+				g := &local[b]
+				g.visits++
+				seen.add(int32(b), visitor[i])
+				if pv[i] == 1 {
+					g.bounces++
+				}
+				g.engaged += int64(engaged[i])
+			})
+			for b, n := range seen.counts() {
+				local[b].visitors += n
 			}
-		}
-		return out, err
-	}, merge, size); err != nil {
-		return err
-	}
-	return memoEach(s, ctx, q, true, "series pageviews "+key, func(sc *scan) (map[int64]totals, error) {
-		out := map[int64]totals{}
-		ts, _ := sc.sd.timesOf("e.ts")
-		name, err := sc.sd.int32s("e.name")
-		if err != nil {
-			return nil, err
-		}
-		pageview := dictID(sc.sd, "e.name", "pageview")
-		local := make([]int64, len(starts))
-		err = sc.events(from, to, func(i int, _ int32) {
-			if name[i] == pageview {
-				if b := bucketOf(starts, to, ts[i]); b >= 0 {
-					local[b]++
+			for b, t := range local {
+				if t.visits > 0 {
+					out[starts[b]] = t
 				}
 			}
-		})
-		for b, n := range local {
-			if n > 0 {
-				out[starts[b]] = totals{pageviews: n}
+			return out, err
+		}, mergeInto(got), size)
+	}, func() error {
+		return memoEach(s, ctx, q, true, "series pageviews "+key, func(sc *scan) (map[int64]totals, error) {
+			out := map[int64]totals{}
+			ts, _ := sc.sd.timesOf("e.ts")
+			name, err := sc.sd.int32s("e.name")
+			if err != nil {
+				return nil, err
 			}
-		}
-		return out, err
-	}, merge, size)
+			pageview := dictID(sc.sd, "e.name", "pageview")
+			local := make([]int64, len(starts))
+			err = sc.events(from, to, func(i int, _ int32) {
+				if name[i] == pageview {
+					if b := bucketOf(starts, to, ts[i]); b >= 0 {
+						local[b]++
+					}
+				}
+			})
+			for b, n := range local {
+				if n > 0 {
+					out[starts[b]] = totals{pageviews: n}
+				}
+			}
+			return out, err
+		}, mergeInto(pageviews), size)
+	})
+	for b := range got {
+		got[b].add(pageviews[b])
+	}
+	return err
 }
 
 // coldBreakdown adds the segments' rows of a dimension to rows, by label.

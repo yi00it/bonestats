@@ -281,11 +281,16 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		chips = append(chips, chip{f.Dim, d.Label, opLabels[f.Op], f.Value, n.RemoveFilter(i)})
 	}
 
+	// Every query starts at once, in one pass: they read the same days, and
+	// go through them together, so each day is read and unpacked once for
+	// all of them (and every core is used).
+	ctx, endPass, err := st.WithPass(ctx, site.ID)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	defer endPass()
 	d := &dashData{ctx: ctx, st: st, q: q, n: n, rowsOf: map[string]func() ([]store.Row, error){}}
-
-	// Every query starts at once: they read the same days, and run together
-	// they share each day's columns while it is unpacked instead of each
-	// unpacking it again (and use every core).
 	compare := qs.Get("compare")
 	if qs.Get("range") == "all" {
 		compare = "off" // nothing exists before the first visit

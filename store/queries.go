@@ -513,62 +513,25 @@ func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
 		return nil, err
 	}
 	defer done()
-	base, err := s.Summary(ctx, q.WithoutGoalFilters())
-	if err != nil {
+	from, args := q.eventScope()
+	out := make([]GoalStat, len(q.Goals))
+	var base Summary
+	// The goals and the base walk the days together.
+	fns := []func() error{func() (err error) {
+		base, err = s.Summary(ctx, q.WithoutGoalFilters())
+		return err
+	}}
+	for i, g := range q.Goals {
+		fns = append(fns, func() error { return s.goalStat(ctx, q, from, args, g, &out[i]) })
+	}
+	if err := together(fns...); err != nil {
 		return nil, err
 	}
-	from, args := q.eventScope()
-	var out []GoalStat
-	for _, g := range q.Goals {
-		cond, cargs := GoalCond(g, "e")
-		st := GoalStat{Goal: g}
-		var rev sql.NullFloat64
-		err := s.reader(ctx).QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.visitor), COUNT(*), SUM(e.revenue) `+from+` AND `+cond,
-			append(append([]any{}, args...), cargs...)...).Scan(&st.Visitors, &st.Count, &rev)
-		if err != nil {
-			return nil, err
-		}
-		st.Revenue = rev.Float64
-		if q.withImported() {
-			dim, cond, arg := "event", "value = ?", any(g.EventName)
-			if g.PagePath != "" {
-				dim, cond, arg = "page", "value GLOB ?", any(globPattern(g.PagePath))
-			}
-			var v, n int64
-			if err := s.reader(ctx).QueryRowContext(ctx, `SELECT COALESCE(SUM(visitors), 0), COALESCE(SUM(count), 0) FROM imported
-				WHERE site_id = ? AND dim = ? AND ts >= ? AND ts < ? AND `+cond, q.SiteID, dim, q.From.Unix(), q.To.Unix(), arg).Scan(&v, &n); err != nil {
-				return nil, err
-			}
-			st.Visitors += v
-			st.Count += n
-		}
-		cold := map[string]*rowAgg{}
-		gk, _ := json.Marshal(g)
-		if err := s.coldEvents(ctx, q, "goal "+string(gk), func(sd *segData) (func(int, func(string)), error) {
-			ok, err := eventMask(sd, g)
-			if err != nil {
-				return nil, err
-			}
-			return func(i int, emit func(string)) {
-				if ok(i) {
-					emit("")
-				}
-			}, nil
-		}, cold); err != nil {
-			return nil, err
-		}
-		if c := cold[""]; c != nil {
-			st.Visitors += c.visitors
-			st.Count += c.count
-			st.Revenue += c.revenue
-		}
+	for i := range out {
+		st := &out[i]
 		if base.Visitors > 0 {
 			st.CR = float64(st.Visitors) * 100 / float64(base.Visitors)
 		}
-		if st.Count > 0 {
-			st.AvgRevenue = st.Revenue / float64(st.Count)
-		}
-		out = append(out, st)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Visitors > out[j].Visitors })
 	var max int64
@@ -581,6 +544,56 @@ func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
 		}
 	}
 	return out, nil
+}
+
+// goalStat counts one goal's conversions into st, all but the rate.
+func (s *Store) goalStat(ctx context.Context, q Query, from string, args []any, g Goal, st *GoalStat) error {
+	cond, cargs := GoalCond(g, "e")
+	*st = GoalStat{Goal: g}
+	var rev sql.NullFloat64
+	err := s.reader(ctx).QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.visitor), COUNT(*), SUM(e.revenue) `+from+` AND `+cond,
+		append(append([]any{}, args...), cargs...)...).Scan(&st.Visitors, &st.Count, &rev)
+	if err != nil {
+		return err
+	}
+	st.Revenue = rev.Float64
+	if q.withImported() {
+		dim, cond, arg := "event", "value = ?", any(g.EventName)
+		if g.PagePath != "" {
+			dim, cond, arg = "page", "value GLOB ?", any(globPattern(g.PagePath))
+		}
+		var v, n int64
+		if err := s.reader(ctx).QueryRowContext(ctx, `SELECT COALESCE(SUM(visitors), 0), COALESCE(SUM(count), 0) FROM imported
+			WHERE site_id = ? AND dim = ? AND ts >= ? AND ts < ? AND `+cond, q.SiteID, dim, q.From.Unix(), q.To.Unix(), arg).Scan(&v, &n); err != nil {
+			return err
+		}
+		st.Visitors += v
+		st.Count += n
+	}
+	cold := map[string]*rowAgg{}
+	gk, _ := json.Marshal(g)
+	if err := s.coldEvents(ctx, q, "goal "+string(gk), func(sd *segData) (func(int, func(string)), error) {
+		ok, err := eventMask(sd, g)
+		if err != nil {
+			return nil, err
+		}
+		return func(i int, emit func(string)) {
+			if ok(i) {
+				emit("")
+			}
+		}, nil
+	}, cold); err != nil {
+		return err
+	}
+	if c := cold[""]; c != nil {
+		st.Visitors += c.visitors
+		st.Count += c.count
+		st.Revenue += c.revenue
+	}
+	if st.Count > 0 {
+		st.AvgRevenue = st.Revenue / float64(st.Count)
+	}
+	return nil
 }
 
 // eventMask returns a test of whether event i of a segment is of goal g:
