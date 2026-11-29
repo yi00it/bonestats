@@ -12,6 +12,8 @@ import (
 	"math"
 	"strings"
 	"sync"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // A segment holds the visits and events of one site's day once they can no
@@ -27,7 +29,10 @@ import (
 // and moving a day into a segment is one transaction.
 
 // segmentFormat is the version of the encoding, stored with each segment.
-const segmentFormat = 1
+// Format 1 compressed columns with deflate, format 2 with zstd, which
+// unpacks about five times faster at the same size. Format 1 is still
+// read: a zstd frame starts with bytes no deflate stream can start with.
+const segmentFormat = 2
 
 // visitStrCols are the string attributes of a visit, in sessions' names.
 var visitStrCols = [...]string{"entry_path", "exit_path", "referrer", "referrer_url", "channel",
@@ -257,23 +262,29 @@ func b2i(b bool) int64 {
 	return 0
 }
 
-func deflate(b []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := flate.NewWriter(&buf, flate.BestCompression)
+// zstdEncoder compresses every column; EncodeAll is safe to call at once
+// from several goroutines.
+var zstdEncoder = sync.OnceValue(func() *zstd.Encoder {
+	e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
 	if err != nil {
-		return nil, err
+		panic(err) // only for bad options
 	}
-	if _, err := w.Write(b); err != nil {
-		return nil, err
-	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return e
+})
+
+func deflate(b []byte) ([]byte, error) {
+	return zstdEncoder().EncodeAll(b, make([]byte, 0, len(b)/2)), nil
 }
 
+var zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+
 func inflate(b []byte) ([]byte, error) {
-	return io.ReadAll(flate.NewReader(bytes.NewReader(b)))
+	var out []byte
+	err := withInflated(b, func(raw []byte) error {
+		out = bytes.Clone(raw)
+		return nil
+	})
+	return out, err
 }
 
 // Decompressors and their buffers are reused: a dashboard unpacks many
@@ -282,28 +293,52 @@ func inflate(b []byte) ([]byte, error) {
 var inflaters = sync.Pool{New: func() any { return &inflater{} }}
 
 type inflater struct {
-	r   io.ReadCloser
+	z   *zstd.Decoder
+	out []byte
+
+	r   io.ReadCloser // format 1
 	src bytes.Reader
 	buf bytes.Buffer
 }
 
-// with inflates b and passes the bytes to fn, which must not keep them.
+// withInflated unpacks b and passes the bytes to fn, which must not keep
+// them.
 func withInflated(b []byte, fn func(raw []byte) error) error {
 	f := inflaters.Get().(*inflater)
 	defer inflaters.Put(f)
-	f.src.Reset(b)
-	if f.r == nil {
-		f.r = flate.NewReader(&f.src)
-	} else if err := f.r.(flate.Resetter).Reset(&f.src, nil); err != nil {
-		return err
+	var raw []byte
+	if bytes.HasPrefix(b, zstdMagic) {
+		if f.z == nil {
+			z, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return err
+			}
+			f.z = z
+		}
+		out, err := f.z.DecodeAll(b, f.out[:0])
+		if err != nil {
+			return err
+		}
+		f.out, raw = out, out
+	} else {
+		f.src.Reset(b)
+		if f.r == nil {
+			f.r = flate.NewReader(&f.src)
+		} else if err := f.r.(flate.Resetter).Reset(&f.src, nil); err != nil {
+			return err
+		}
+		f.buf.Reset()
+		if _, err := f.buf.ReadFrom(f.r); err != nil {
+			return err
+		}
+		raw = f.buf.Bytes()
 	}
-	f.buf.Reset()
-	if _, err := f.buf.ReadFrom(f.r); err != nil {
-		return err
+	err := fn(raw)
+	if cap(f.out) > 16<<20 {
+		f.out = nil // don't keep a huge buffer around
 	}
-	err := fn(f.buf.Bytes())
 	if f.buf.Cap() > 16<<20 {
-		f.buf = bytes.Buffer{} // don't keep a huge buffer around
+		f.buf = bytes.Buffer{}
 	}
 	return err
 }

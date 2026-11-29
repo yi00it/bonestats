@@ -3,6 +3,7 @@ module github.com/yi00it/bonestats
 go 1.27.4
 
 require (
+	github.com/klauspost/compress v1.20.5
 	github.com/oschwald/maxminddb-golang/v2 v2.8.0
 	modernc.org/sqlite v1.61.0
 )

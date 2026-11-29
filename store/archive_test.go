@@ -3,6 +3,8 @@
 package store
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -241,6 +243,29 @@ func TestSegmentEncoding(t *testing.T) {
 	}
 	if err := sameRows(visits, events, v, e); err != nil {
 		t.Error(err)
+	}
+	// Format 1, deflated, reads the same.
+	old := map[string][]byte{}
+	for name, b := range blobs {
+		if !bytes.HasPrefix(b, zstdMagic) {
+			t.Fatalf("%s is not zstd", name)
+		}
+		raw, err := inflate(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		w, _ := flate.NewWriter(&buf, flate.BestCompression)
+		w.Write(raw)
+		w.Close()
+		old[name] = buf.Bytes()
+	}
+	v1, e1, err := newSegData(len(visits), len(events), old).rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sameRows(visits, events, v1, e1); err != nil {
+		t.Errorf("format 1: %v", err)
 	}
 	if v[0].visitor != v[2].visitor || v[0].visitor == v[1].visitor {
 		t.Errorf("visitor numbers %d %d %d", v[0].visitor, v[1].visitor, v[2].visitor)
