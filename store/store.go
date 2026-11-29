@@ -43,6 +43,8 @@ type Store struct {
 	rdb   *sql.DB
 	cdb   *sql.DB
 	cache *segCache // segments recently read by queries
+	hot   *hotStore // the recent visits in memory
+	noHot bool      // tests: read every row with SQL, as before
 }
 
 // readers is the size of the dashboard's read-only pool, collectReaders
@@ -293,7 +295,7 @@ func Open(path string) (*Store, error) {
 	// SQLite allows a single writer; one connection avoids SQLITE_BUSY churn
 	// and is plenty for this workload.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, cache: newSegCache(SegmentCacheSize)}
+	s := &Store{db: db, cache: newSegCache(SegmentCacheSize), hot: newHotStore()}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -729,6 +731,7 @@ func (s *Store) DeleteSite(ctx context.Context, id int64) error {
 			return err
 		}
 	}
+	s.hot.changed(id)
 	if err := s.deleteSegments(ctx, id); err != nil {
 		return err
 	}
@@ -824,7 +827,7 @@ func (s *Store) RecordEvent(ctx context.Context, e Event) error {
 		e.SiteID, now, sessionID, e.Name, e.Path, props, e.Revenue); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.hot.committed(tx, e.SiteID, sessionID)
 }
 
 type querier interface {
@@ -916,7 +919,7 @@ func (s *Store) RecordLeave(ctx context.Context, l Leave) (bool, error) {
 			return false, err
 		}
 	}
-	return human, tx.Commit()
+	return human, s.hot.committed(tx, l.SiteID, sessionID)
 }
 
 // Vitals are a page load's Core Web Vitals: milliseconds, CLS unitless. nil
@@ -1200,6 +1203,9 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 			if _, err := s.deleteChunks(ctx, q, site.ID, cut); err != nil {
 				return n, err
 			}
+		}
+		if cut > hotNow().Add(-hotSpan-24*time.Hour).Unix() {
+			s.hot.changed(site.ID) // retention reached into the recent days
 		}
 		deleted, err = s.pruneSegments(ctx, site.ID, cut)
 		n += deleted

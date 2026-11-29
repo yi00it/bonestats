@@ -48,6 +48,7 @@ func archivable(alias string) string {
 // rows, and only then are the rows deleted. Run it regularly; a day of
 // visits imported later becomes a segment of its own.
 func (s *Store) Archive(ctx context.Context, now time.Time, loc *time.Location) (int64, error) {
+	s.SetTimezone(loc)
 	cutoff := localMidnight(now.Add(-archiveDelay).In(loc))
 	sites, err := s.Sites(ctx)
 	if err != nil {
@@ -70,6 +71,9 @@ func (s *Store) Archive(ctx context.Context, now time.Time, loc *time.Location) 
 				end = cutoff
 			}
 			n, err := s.archiveDay(ctx, site.ID, day, end)
+			for try := 0; errors.Is(err, errRowsChanged) && try < 3; try++ {
+				n, err = s.archiveDay(ctx, site.ID, day, end)
+			}
 			if err != nil {
 				return moved, fmt.Errorf("archive %s %s: %w", site.Domain, day.Format("2006-01-02"), err)
 			}
@@ -89,20 +93,52 @@ func localMidnight(t time.Time) time.Time {
 // archiveDay moves the archivable visits of a site that started in
 // [from, to) into a new segment.
 func (s *Store) archiveDay(ctx context.Context, siteID int64, from, to time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// The day can't change any more, so it is read, encoded and checked
+	// without holding the writer: beacons keep being stored meanwhile.
+	args := []any{siteID, from.Unix(), to.Unix()}
+	rtx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	args := []any{siteID, from.Unix(), to.Unix()}
-	visits, events, err := loadVisits(ctx, tx, archivable("s"), args...)
+	visits, events, err := loadVisits(ctx, rtx, archivable("s"), args...)
+	var fp fingerprint
+	if err == nil {
+		fp, err = rowsFingerprint(ctx, rtx, args)
+	}
+	rtx.Rollback()
 	if err != nil {
 		return 0, err
 	}
 	if len(visits) == 0 {
 		return 0, nil
 	}
-	if err := insertSegment(ctx, tx, siteID, from.Format("2006-01-02"), visits, events); err != nil {
+	sg, err := buildSegment(visits, events)
+	if err != nil {
+		return 0, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		tx.Rollback()
+		s.db.ExecContext(context.WithoutCancel(ctx), `PRAGMA secure_delete = 1`)
+	}()
+	// Should an import have completed or been deleted in between, the rows
+	// differ: leave the day for the next run.
+	if now, err := rowsFingerprint(ctx, tx, args); err != nil {
+		return 0, err
+	} else if now != fp {
+		return 0, errRowsChanged
+	}
+	if err := sg.store(ctx, tx, siteID, from.Format("2006-01-02")); err != nil {
+		return 0, err
+	}
+	// The rows' visitor hashes can't be reversed any more (their day's
+	// salt is gone), so the freed pages needn't be overwritten: that would
+	// double the writes. The connection overwrites again afterwards.
+	if _, err := tx.ExecContext(ctx, `PRAGMA secure_delete = 0`); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM events WHERE session_id IN (SELECT id FROM sessions s WHERE `+archivable("s")+`)`, args...)
@@ -118,7 +154,37 @@ func (s *Store) archiveDay(ctx context.Context, siteID int64, from, to time.Time
 	if n, _ := res.RowsAffected(); n != int64(len(visits)) {
 		return 0, fmt.Errorf("deleted %d visits, archived %d", n, len(visits))
 	}
-	return int64(len(visits)), tx.Commit()
+	// No query starts between the commit and the copy in memory dropping
+	// the archived visits, so none counts them twice or not at all.
+	s.hot.mu.Lock()
+	defer s.hot.mu.Unlock()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.hot.archived(siteID, visits)
+	return int64(len(visits)), nil
+}
+
+var errRowsChanged = errors.New("the rows changed while archiving")
+
+// fingerprint sums up the archivable rows of a day, to notice a change.
+type fingerprint [10]int64
+
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func rowsFingerprint(ctx context.Context, q rowQueryer, args []any) (fingerprint, error) {
+	var f fingerprint
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(id), 0), COALESCE(SUM(last_seen), 0), COALESCE(SUM(engaged), 0),
+		COALESCE(SUM(pageviews + human), 0) FROM sessions s WHERE `+archivable("s"), args...).Scan(&f[0], &f[1], &f[2], &f[3], &f[4])
+	if err != nil {
+		return f, err
+	}
+	err = q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(e.id), 0), COALESCE(SUM(e.ts), 0), COALESCE(SUM(COALESCE(e.engaged, 0)), 0),
+		COALESCE(SUM(COALESCE(e.scroll, 0) + COALESCE(e.lcp, 0) + COALESCE(e.cls, 0) + COALESCE(e.inp, 0) + COALESCE(e.fcp, 0) + COALESCE(e.ttfb, 0)), 0)
+		FROM events e JOIN sessions s ON s.id = e.session_id WHERE `+archivable("s"), args...).Scan(&f[5], &f[6], &f[7], &f[8], &f[9])
+	return f, err
 }
 
 type queryer interface {
@@ -153,7 +219,7 @@ func loadVisits(ctx context.Context, q queryer, where string, args ...any) ([]se
 		return nil, nil, err
 	}
 
-	rows, err = q.QueryContext(ctx, `SELECT e.session_id, e.ts, e.name, e.path, e.props, e.revenue, e.scroll, e.engaged, `+
+	rows, err = q.QueryContext(ctx, `SELECT e.id, e.session_id, e.ts, e.name, e.path, e.props, e.revenue, e.scroll, e.engaged, `+
 		`e.`+strings.Join(segVitals[:], ", e.")+` FROM events e JOIN sessions s ON s.id = e.session_id WHERE `+where+` ORDER BY e.ts, e.id`, args...)
 	if err != nil {
 		return nil, nil, err
@@ -166,7 +232,7 @@ func loadVisits(ctx context.Context, q queryer, where string, args ...any) ([]se
 		var props sql.NullString
 		var rev sql.NullFloat64
 		var ints [7]sql.NullInt64
-		if err := rows.Scan(&sid, &e.ts, &e.name, &e.path, &props, &rev, &ints[0], &ints[1], &ints[2], &ints[3], &ints[4], &ints[5], &ints[6]); err != nil {
+		if err := rows.Scan(&e.id, &sid, &e.ts, &e.name, &e.path, &props, &rev, &ints[0], &ints[1], &ints[2], &ints[3], &ints[4], &ints[5], &ints[6]); err != nil {
 			return nil, nil, err
 		}
 		i, ok := index[sid]
@@ -193,51 +259,70 @@ func loadVisits(ctx context.Context, q queryer, where string, args ...any) ([]se
 	return visits, events, rows.Err()
 }
 
-// insertSegment encodes visits and events, checks that they read back the
-// same, and stores them as a segment.
-func insertSegment(ctx context.Context, tx *sql.Tx, siteID int64, day string, visits []segVisit, events []segEvent) error {
+// builtSegment is a segment encoded and checked, ready to be stored.
+type builtSegment struct {
+	blobs                   map[string][]byte
+	first, last             int64
+	visits, events          int
+	firstHuman, firstNative sql.NullInt64
+}
+
+// buildSegment encodes visits and events and checks that they read back
+// the same, also as queries read them.
+func buildSegment(visits []segVisit, events []segEvent) (*builtSegment, error) {
 	blobs, err := encodeSegment(visits, events)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sd := newSegData(len(visits), len(events), blobs)
 	gotV, gotE, err := sd.rows()
 	if err != nil {
-		return fmt.Errorf("reading back: %w", err)
+		return nil, fmt.Errorf("reading back: %w", err)
 	}
 	if err := sameRows(visits, events, gotV, gotE); err != nil {
-		return fmt.Errorf("reading back: %w", err)
+		return nil, fmt.Errorf("reading back: %w", err)
 	}
 	if err := sd.fitsQueries(); err != nil {
-		return err
+		return nil, err
 	}
-
-	first, last := visits[0].start, int64(math.MinInt64)
-	var firstHuman, firstNative sql.NullInt64
+	b := &builtSegment{blobs: blobs, first: visits[0].start, last: math.MinInt64, visits: len(visits), events: len(events)}
 	for _, v := range visits {
-		first, last = min(first, v.start), max(last, v.lastSeen)
-		if v.human && !firstHuman.Valid {
-			firstHuman = sql.NullInt64{Int64: v.start, Valid: true}
+		b.first, b.last = min(b.first, v.start), max(b.last, v.lastSeen)
+		if v.human && !b.firstHuman.Valid {
+			b.firstHuman = sql.NullInt64{Int64: v.start, Valid: true}
 		}
-		if v.importID == 0 && !firstNative.Valid {
-			firstNative = sql.NullInt64{Int64: v.start, Valid: true}
+		if v.importID == 0 && !b.firstNative.Valid {
+			b.firstNative = sql.NullInt64{Int64: v.start, Valid: true}
 		}
 	}
 	for _, e := range events {
-		first, last = min(first, e.ts), max(last, e.ts)
+		b.first, b.last = min(b.first, e.ts), max(b.last, e.ts)
 	}
+	return b, nil
+}
+
+func (b *builtSegment) store(ctx context.Context, tx *sql.Tx, siteID int64, day string) error {
 	var id int64
 	if err := tx.QueryRowContext(ctx, `INSERT INTO segments(site_id, day, first, last, visits, events, first_human, first_native, format, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-		siteID, day, first, last, len(visits), len(events), firstHuman, firstNative, segmentFormat, time.Now().Unix()).Scan(&id); err != nil {
+		siteID, day, b.first, b.last, b.visits, b.events, b.firstHuman, b.firstNative, segmentFormat, time.Now().Unix()).Scan(&id); err != nil {
 		return err
 	}
-	for name, b := range blobs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO segment_columns(segment_id, name, data) VALUES(?, ?, ?)`, id, name, b); err != nil {
+	for name, blob := range b.blobs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO segment_columns(segment_id, name, data) VALUES(?, ?, ?)`, id, name, blob); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// insertSegment builds and stores a segment.
+func insertSegment(ctx context.Context, tx *sql.Tx, siteID int64, day string, visits []segVisit, events []segEvent) error {
+	b, err := buildSegment(visits, events)
+	if err != nil {
+		return err
+	}
+	return b.store(ctx, tx, siteID, day)
 }
 
 // sameRows compares rows with what a segment made of them reads back as.

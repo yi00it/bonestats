@@ -63,7 +63,7 @@ func (t *totals) add(o totals) {
 func (t totals) dur() float64 { return float64(t.engaged)/1000 + float64(t.importedDur) }
 
 func (s *Store) Summary(ctx context.Context, q Query) (Summary, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -179,7 +179,7 @@ type Series struct {
 }
 
 func (s *Store) Timeseries(ctx context.Context, q Query, iv Interval) (Series, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return Series{}, err
 	}
@@ -300,7 +300,7 @@ type Row struct {
 // Breakdown groups by a dimension, ordered by visitors (pages by pageviews).
 // When a goal filter is active, rows get a conversion rate.
 func (s *Store) Breakdown(ctx context.Context, q Query, dim string, limit int) ([]Row, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +489,7 @@ type GoalStat struct {
 // GoalStats returns conversions for every configured goal. The conversion
 // rate is relative to all visitors matching the filters except goal filters.
 func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +589,7 @@ func eventMask(sd *segData, g Goal) (func(i int) bool, error) {
 // CustomEvents lists all custom events, configured as goals or not.
 // CustomEvents lists all custom events, configured as goals or not.
 func (s *Store) CustomEvents(ctx context.Context, q Query, limit int) ([]Row, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +676,7 @@ func (q Query) propScope() (string, []any) {
 // PropKeys lists custom property names seen in the window, most used first.
 // PropKeys lists custom property names seen in the window, most used first.
 func (s *Store) PropKeys(ctx context.Context, q Query) ([]string, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -703,7 +703,7 @@ func (s *Store) PropKeys(ctx context.Context, q Query) ([]string, error) {
 // PropValues breaks a property down by value; Count is the number of events.
 // PropValues breaks a property down by value; Count is the number of events.
 func (s *Store) PropValues(ctx context.Context, q Query, key string, limit int) ([]Row, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -755,7 +755,7 @@ type FunnelStep struct {
 // FunnelStats counts visitors who completed each step in order within a
 // single visit.
 func (s *Store) FunnelStats(ctx context.Context, q Query, f Funnel) ([]FunnelStep, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -862,7 +862,7 @@ func (q Query) vitalsScope() (string, []any) {
 	loads := `SELECT e.path, e.lcp, e.cls / 1000.0 AS cls, e.inp, e.fcp, e.ttfb FROM events e %s
 		WHERE e.site_id = ? AND e.ts >= ? AND e.ts < ? AND e.name = 'pageview'
 		AND (e.lcp IS NOT NULL OR e.cls IS NOT NULL OR e.inp IS NOT NULL OR e.fcp IS NOT NULL OR e.ttfb IS NOT NULL)`
-	args := []any{q.SiteID, q.From.Unix(), q.To.Unix()}
+	args := []any{q.SiteID, q.From.Unix(), q.eventsBefore()}
 	unlinked := `SELECT u.path, u.lcp, u.cls / 1000.0, u.inp, u.fcp, u.ttfb FROM vitals_unlinked u
 		WHERE u.site_id = ? AND u.ts >= ? AND u.ts < ?`
 	uargs := []any{q.SiteID, q.From.Unix(), q.To.Unix()}
@@ -885,8 +885,12 @@ func (q Query) vitalsScope() (string, []any) {
 		}
 	}
 	join := ""
-	if len(rest) > 0 {
+	if len(rest) > 0 || q.rowsTo != 0 {
 		join = "JOIN sessions s ON s.id = e.session_id"
+	}
+	if q.rowsTo != 0 {
+		loads += " AND s.started_at < ?"
+		args = append(args, q.rowsTo)
 	}
 	q.Filters = rest
 	c, a := q.conds(false)
@@ -1003,7 +1007,7 @@ func nth(vals []float64, k int) float64 {
 // VitalsSummary returns the 75th percentile of each metric (the value Google
 // uses to assess Core Web Vitals).
 func (s *Store) VitalsSummary(ctx context.Context, q Query) (map[string]VitalStat, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,7 +1033,7 @@ func (s *Store) VitalsSummary(ctx context.Context, q Query) (map[string]VitalSta
 // VitalsByPage returns p75 of every metric for the pages with the most samples.
 // VitalsByPage returns p75 of every metric for the pages with the most samples.
 func (s *Store) VitalsByPage(ctx context.Context, q Query, limit int) ([]PageVitals, error) {
-	ctx, done, err := s.snapshot(ctx)
+	ctx, q, done, err := s.snapshot(ctx, q)
 	if err != nil {
 		return nil, err
 	}

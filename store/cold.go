@@ -103,6 +103,9 @@ func (s *Store) coldParts(ctx context.Context, q Query) ([]*segData, error) {
 		}
 		out = append(out, sd)
 	}
+	if hq, ok := ctx.Value(snapshotKey{}).(*hotQuery); ok && hq.sd != nil && hq.siteID == q.SiteID {
+		out = append(out, hq.sd)
+	}
 	return out, nil
 }
 
@@ -112,15 +115,27 @@ type snapshotKey struct{}
 // database as of one moment, so a day that is being archived counts once:
 // in the rows or in its segment. Queries called within one share it. done
 // ends it.
-func (s *Store) snapshot(ctx context.Context) (context.Context, func(), error) {
-	if _, ok := ctx.Value(snapshotKey{}).(*sql.Tx); ok {
-		return ctx, func() {}, nil
+//
+// It also syncs the in-memory copy of the site's recent visits (see
+// hot.go) and returns q with the rows SQL reads limited to the others.
+func (s *Store) snapshot(ctx context.Context, q Query) (context.Context, Query, func(), error) {
+	hq, ok := ctx.Value(snapshotKey{}).(*hotQuery)
+	done := func() {}
+	if !ok {
+		var err error
+		if hq, err = s.beginSnapshot(ctx, q.SiteID); err != nil {
+			return ctx, q, nil, err
+		}
+		ctx = context.WithValue(ctx, snapshotKey{}, hq)
+		done = func() {
+			hq.tx.Rollback()
+			hq.conn.Close()
+		}
+	} else if hq.siteID != q.SiteID {
+		return ctx, q, nil, fmt.Errorf("store: a query of site %d in a snapshot of site %d", q.SiteID, hq.siteID)
 	}
-	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return ctx, nil, err
-	}
-	return context.WithValue(ctx, snapshotKey{}, tx), func() { tx.Rollback() }, nil
+	q.rowsTo, q.eventsTo = hq.from, hq.eventsTo
+	return ctx, q, done, nil
 }
 
 // reader is the query's snapshot, or the read pool outside one.
@@ -128,8 +143,8 @@ func (s *Store) reader(ctx context.Context) interface {
 	queryer
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 } {
-	if tx, ok := ctx.Value(snapshotKey{}).(*sql.Tx); ok {
-		return tx
+	if hq, ok := ctx.Value(snapshotKey{}).(*hotQuery); ok {
+		return hq.tx
 	}
 	return s.rdb
 }

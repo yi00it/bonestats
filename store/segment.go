@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 )
 
@@ -50,6 +51,7 @@ type segVisit struct {
 // segEvent is an event as a segment stores it; visit is the index of its
 // visit in the segment's visits.
 type segEvent struct {
+	id              int64 // its row in SQLite, not stored
 	visit           int
 	ts              int64
 	name, path      string
@@ -274,6 +276,97 @@ func inflate(b []byte) ([]byte, error) {
 	return io.ReadAll(flate.NewReader(bytes.NewReader(b)))
 }
 
+// Decompressors and their buffers are reused: a dashboard unpacks many
+// columns, and allocating for each made the process grow far beyond what
+// it keeps.
+var inflaters = sync.Pool{New: func() any { return &inflater{} }}
+
+type inflater struct {
+	r   io.ReadCloser
+	src bytes.Reader
+	buf bytes.Buffer
+}
+
+// with inflates b and passes the bytes to fn, which must not keep them.
+func withInflated(b []byte, fn func(raw []byte) error) error {
+	f := inflaters.Get().(*inflater)
+	defer inflaters.Put(f)
+	f.src.Reset(b)
+	if f.r == nil {
+		f.r = flate.NewReader(&f.src)
+	} else if err := f.r.(flate.Resetter).Reset(&f.src, nil); err != nil {
+		return err
+	}
+	f.buf.Reset()
+	if _, err := f.buf.ReadFrom(f.r); err != nil {
+		return err
+	}
+	err := fn(f.buf.Bytes())
+	if f.buf.Cap() > 16<<20 {
+		f.buf = bytes.Buffer{} // don't keep a huge buffer around
+	}
+	return err
+}
+
+// decode calls put with every value of a stored column, in order: v is
+// the value and null tells a NULL of a kindNull column. A column the
+// segment lacks reads as zeros (or NULLs), so columns can be added in later
+// formats.
+func (sd *segData) decode(name string, put func(i int, v int64, null bool)) error {
+	kind, ok := segColumns[name]
+	if !ok {
+		return fmt.Errorf("segment: no column %s", name)
+	}
+	n := sd.visits
+	if name[0] == 'e' {
+		n = sd.events
+	}
+	blob, ok := sd.blobs[name]
+	if !ok {
+		for i := range n {
+			put(i, 0, kind == kindNull)
+		}
+		return nil
+	}
+	err := withInflated(blob, func(raw []byte) error {
+		var prev int64
+		for i := range n {
+			var v int64
+			var k int
+			null := false
+			if kind == kindNull {
+				var u uint64
+				u, k = binary.Uvarint(raw)
+				if u == 0 {
+					null = true
+				} else {
+					u--
+					v = int64(u>>1) ^ -int64(u&1)
+				}
+			} else {
+				v, k = binary.Varint(raw)
+				if kind == kindDelta {
+					v += prev
+					prev = v
+				}
+			}
+			if k <= 0 {
+				return errors.New("short column")
+			}
+			put(i, v, null)
+			raw = raw[k:]
+		}
+		if len(raw) != 0 {
+			return fmt.Errorf("%d bytes left", len(raw))
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("segment: %s: %w", name, err)
+	}
+	return nil
+}
+
 // segData is a stored segment: its columns are unpacked when first used.
 // Queries running at the same time share it.
 type segData struct {
@@ -318,53 +411,18 @@ func (sd *segData) colLocked(name string) ([]int64, error) {
 	if v, ok := sd.cols[name]; ok {
 		return v, nil
 	}
-	kind, ok := segColumns[name]
-	if !ok {
-		return nil, fmt.Errorf("segment: no column %s", name)
-	}
 	n := sd.visits
-	if name[0] == 'e' {
+	if strings.HasPrefix(name, "e.") {
 		n = sd.events
 	}
 	vals := make([]int64, n)
-	if blob, ok := sd.blobs[name]; ok {
-		raw, err := inflate(blob)
-		if err != nil {
-			return nil, fmt.Errorf("segment: %s: %w", name, err)
+	if err := sd.decode(name, func(i int, v int64, null bool) {
+		if null {
+			v = nullValue
 		}
-		var prev int64
-		for i := range vals {
-			var v int64
-			var k int
-			if kind == kindNull {
-				var u uint64
-				u, k = binary.Uvarint(raw)
-				if u == 0 {
-					v = nullValue
-				} else {
-					u--
-					v = int64(u>>1) ^ -int64(u&1)
-				}
-			} else {
-				v, k = binary.Varint(raw)
-				if kind == kindDelta {
-					v += prev
-					prev = v
-				}
-			}
-			if k <= 0 {
-				return nil, fmt.Errorf("segment: %s: short column", name)
-			}
-			vals[i] = v
-			raw = raw[k:]
-		}
-		if len(raw) != 0 {
-			return nil, fmt.Errorf("segment: %s: %d bytes left", name, len(raw))
-		}
-	} else if kind == kindNull {
-		for i := range vals {
-			vals[i] = nullValue
-		}
+		vals[i] = v
+	}); err != nil {
+		return nil, err
 	}
 	sd.cols[name] = vals
 	return vals, nil
@@ -384,21 +442,27 @@ func (sd *segData) int32s(name string) ([]int32, error) {
 	if name == "v.start" || name == "e.ts" || name == "e.revenue" {
 		return nil, fmt.Errorf("segment: %s is not a 32-bit column", name)
 	}
-	wide, err := sd.colLocked(name)
-	if err != nil {
-		return nil, err
+	n := sd.visits
+	if strings.HasPrefix(name, "e.") {
+		n = sd.events
 	}
-	delete(sd.cols, name)
-	out := make([]int32, len(wide))
-	for i, v := range wide {
+	out := make([]int32, n)
+	var bad int64
+	tooBig := false
+	if err := sd.decode(name, func(i int, v int64, null bool) {
 		switch {
-		case v == nullValue:
+		case null:
 			out[i] = null32
 		case v <= null32 || v > math.MaxInt32:
-			return nil, fmt.Errorf("segment: %s: value %d out of range", name, v)
+			bad, tooBig = v, true
 		default:
 			out[i] = int32(v)
 		}
+	}); err != nil {
+		return nil, err
+	}
+	if tooBig {
+		return nil, fmt.Errorf("segment: %s: value %d out of range", name, bad)
 	}
 	sd.ints[name] = out
 	sd.size += 4 * int64(len(out))

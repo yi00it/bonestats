@@ -80,9 +80,19 @@ func roundAll(x any) any {
 	return x
 }
 
-// Every query gives the same results once the days it reads are segments:
-// the Go scans give what the SQL gave.
-func TestSegmentsMatchRows(t *testing.T) {
+// parity is a site with visits of every kind on four days from start, its
+// goals and a funnel, and the filters and ranges compared.
+type parity struct {
+	s       *Store
+	site    Site
+	start   time.Time
+	goals   []Goal
+	funnel  Funnel
+	ranges  [][2]time.Time
+	filters [][]Filter
+}
+
+func newParity(t *testing.T) *parity {
 	ctx := context.Background()
 	s, site := open(t)
 	start := time.Date(2026, 3, 1, 0, 0, 0, 0, berlin)
@@ -129,16 +139,50 @@ func TestSegmentsMatchRows(t *testing.T) {
 		{{"prop:plan", OpContains, "P"}},
 		{{"country", OpIs, "DE"}, {"page", OpIs, "/blog/a"}, {"goal", OpIs, "Purchase"}},
 	}
-	query := func(r [2]time.Time, f []Filter) Query {
-		return Query{SiteID: site.ID, From: r[0], To: r[1], Location: berlin, Filters: f, Goals: goals}
-	}
-	var want []map[string]string
-	for _, r := range ranges {
-		for _, f := range filters {
-			want = append(want, report(t, s, query(r, f), funnel))
+	return &parity{s: s, site: site, start: start, goals: goals, funnel: funnel, ranges: ranges, filters: filters}
+}
+
+func (p *parity) query(r [2]time.Time, f []Filter) Query {
+	return Query{SiteID: p.site.ID, From: r[0], To: r[1], Location: berlin, Filters: f, Goals: p.goals}
+}
+
+// reports runs every query of every range and filter.
+func (p *parity) reports(t *testing.T) []map[string]string {
+	t.Helper()
+	var out []map[string]string
+	for _, r := range p.ranges {
+		for _, f := range p.filters {
+			out = append(out, report(t, p.s, p.query(r, f), p.funnel))
 		}
 	}
+	return out
+}
 
+// compare reports the queries whose results differ from want.
+func (p *parity) compare(t *testing.T, stage string, want []map[string]string) {
+	t.Helper()
+	got := p.reports(t)
+	i := 0
+	for _, r := range p.ranges {
+		for _, f := range p.filters {
+			for name, w := range want[i] {
+				if got[i][name] != w {
+					t.Errorf("%s: %v to %v, %v: %s\n got %s\nwant %s", stage, r[0].Format("02 15h"), r[1].Format("02 15h"), f, name, got[i][name], w)
+				}
+			}
+			i++
+		}
+	}
+}
+
+// Every query gives the same results once the days it reads are segments:
+// the Go scans give what the SQL gave.
+func TestSegmentsMatchRows(t *testing.T) {
+	ctx := context.Background()
+	p := newParity(t)
+	s, start := p.s, p.start
+	s.noHot = true
+	want := p.reports(t)
 	// Three days become segments, the fourth stays rows.
 	if _, err := s.Archive(ctx, start.AddDate(0, 0, 3).Add(time.Hour), berlin); err != nil {
 		t.Fatal(err)
@@ -149,18 +193,7 @@ func TestSegmentsMatchRows(t *testing.T) {
 	if n := count(t, s, `SELECT COUNT(*) FROM sessions`); n == 0 {
 		t.Fatal("no rows left")
 	}
-	i := 0
-	for _, r := range ranges {
-		for _, f := range filters {
-			got := report(t, s, query(r, f), funnel)
-			for name, w := range want[i] {
-				if got[name] != w {
-					t.Errorf("%v to %v, %v: %s\n got %s\nwant %s", r[0].Format("02 15h"), r[1].Format("02 15h"), f, name, got[name], w)
-				}
-			}
-			i++
-		}
-	}
+	p.compare(t, "segments", want)
 }
 
 // p75 is the value SQL's cume_dist gives, with ties and any count.

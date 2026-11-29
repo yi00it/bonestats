@@ -3,6 +3,7 @@
 package store
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -99,6 +100,26 @@ type Query struct {
 	// noImported leaves imported totals out even without filters, for the
 	// baseline of a filtered view (see WithoutGoalFilters).
 	noImported bool
+
+	// rowsTo and eventsTo limit what SQL reads to the visits that started
+	// before rowsTo and their events before eventsTo; later ones are in
+	// memory (see hot.go). 0 = no limit.
+	rowsTo, eventsTo int64
+}
+
+// visitsBefore and eventsBefore are the ends of the ranges SQL reads.
+func (q Query) visitsBefore() int64 {
+	if q.rowsTo != 0 {
+		return min(q.To.Unix(), q.rowsTo)
+	}
+	return q.To.Unix()
+}
+
+func (q Query) eventsBefore() int64 {
+	if q.eventsTo != 0 {
+		return min(q.To.Unix(), q.eventsTo)
+	}
+	return q.To.Unix()
 }
 
 // withImported reports whether imported daily totals belong in the
@@ -239,12 +260,16 @@ func (q Query) conds(eventScope bool) (string, []any) {
 func (q Query) sessionScope() (string, []any) {
 	c, a := q.conds(false)
 	return `FROM sessions s WHERE s.site_id = ? AND s.started_at >= ? AND s.started_at < ? AND s.pageviews > 0 AND s.human = 1` + c,
-		append([]any{q.SiteID, q.From.Unix(), q.To.Unix()}, a...)
+		append([]any{q.SiteID, q.From.Unix(), q.visitsBefore()}, a...)
 }
 
 // eventScope is the FROM/WHERE for event-level metrics.
 func (q Query) eventScope() (string, []any) {
 	c, a := q.conds(true)
-	return `FROM events e JOIN sessions s ON s.id = e.session_id WHERE e.site_id = ? AND e.ts >= ? AND e.ts < ? AND s.human = 1` + c,
-		append([]any{q.SiteID, q.From.Unix(), q.To.Unix()}, a...)
+	rowsTo := int64(math.MaxInt64)
+	if q.rowsTo != 0 {
+		rowsTo = q.rowsTo
+	}
+	return `FROM events e JOIN sessions s ON s.id = e.session_id WHERE e.site_id = ? AND e.ts >= ? AND e.ts < ? AND s.human = 1 AND s.started_at < ?` + c,
+		append([]any{q.SiteID, q.From.Unix(), q.eventsBefore(), rowsTo}, a...)
 }

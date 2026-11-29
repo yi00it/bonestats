@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -95,6 +96,11 @@ func main() {
 	}
 
 	store.SegmentCacheSize = int64(*cacheMB) << 20
+	// Collect garbage harder before the process outgrows what it keeps:
+	// the cache, today's visits and a dashboard's work. GOMEMLIMIT wins.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(store.SegmentCacheSize + 512<<20)
+	}
 	st, err := store.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("database: %v", err)
@@ -166,6 +172,7 @@ func main() {
 		go pruneLoop(ctx, st, time.Duration(*retention)*24*time.Hour)
 	}
 	go saltLoop(ctx, collector)
+	st.SetTimezone(loc)
 	go archiveLoop(ctx, st, loc)
 	if mailer != nil {
 		go report.Run(ctx, st, mailer, loc)

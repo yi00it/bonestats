@@ -77,6 +77,7 @@ func (s *Store) DeleteImport(ctx context.Context, siteID, id int64) error {
 			break
 		}
 	}
+	s.hot.changed(siteID)
 	if _, _, err := s.rewriteSegments(ctx, siteID, nil, func(v segVisit) bool { return v.importID != id }, nil); err != nil {
 		return err
 	}
@@ -195,17 +196,23 @@ func (w *ImportWriter) flush() error {
 		return err
 	}
 	defer tx.Rollback()
+	ids := make([]int64, 0, len(w.batchVisits))
 	for _, v := range w.batchVisits {
-		if err := w.insertVisit(tx, v); err != nil {
+		id, err := w.insertVisit(tx, v)
+		if err != nil {
 			return err
 		}
+		ids = append(ids, id)
 	}
 	for _, r := range w.batchRows {
 		if err := w.insertRow(tx, r); err != nil {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if len(ids) == 0 {
+		ids = append(ids, 0) // rows of totals only: nothing in memory changed
+	}
+	if err := w.s.hot.committed(tx, w.siteID, ids...); err != nil {
 		return err
 	}
 	w.batchVisits, w.batchRows, w.pending = w.batchVisits[:0], w.batchRows[:0], 0
@@ -244,7 +251,7 @@ func (w *ImportWriter) AddVisit(v ImportedVisit, loc *time.Location) error {
 	return w.add(1 + len(v.Events))
 }
 
-func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) error {
+func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) (int64, error) {
 	var pageviews, engaged int64
 	entry, exit := "", ""
 	for _, e := range v.Events {
@@ -271,7 +278,7 @@ func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) error {
 		a.Referrer, a.ReferrerURL, a.Channel, a.UTMSource, a.UTMMedium, a.UTMCampaign, a.UTMTerm, a.UTMContent,
 		a.Country, a.Region, a.City, a.Browser, a.BrowserVersion, a.OS, a.OSVersion, a.Device, a.Screen, engaged, w.id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	sid, _ := res.LastInsertId()
 	for _, e := range v.Events {
@@ -282,10 +289,10 @@ func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) error {
 		}
 		if _, err := tx.ExecContext(w.ctx, `INSERT INTO events(site_id, ts, session_id, name, path, props, engaged)
 			VALUES(?, ?, ?, ?, ?, ?, ?)`, w.siteID, e.Time.Unix(), sid, e.Name, e.Path, props, e.Engaged); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return sid, nil
 }
 
 // AddRow stores one row of daily totals.
