@@ -65,7 +65,7 @@ func TestChunkedDeletes(t *testing.T) {
 	if got := count(t, s, `SELECT COUNT(*) FROM events WHERE site_id = ?`, a.ID); got != 24 {
 		t.Errorf("site a kept %d events, want 24", got)
 	}
-	for _, table := range []string{"events", "sessions", "vitals"} {
+	for _, table := range []string{"events", "sessions", "vitals_unlinked"} {
 		if got := count(t, s, `SELECT COUNT(*) FROM `+table+` WHERE site_id = ?`, b.ID); got != 0 {
 			t.Errorf("site b kept %d old %s", got, table)
 		}
@@ -79,7 +79,7 @@ func TestChunkedDeletes(t *testing.T) {
 	if err := s.DeleteSite(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"events", "sessions", "vitals"} {
+	for _, table := range []string{"events", "sessions", "vitals_unlinked"} {
 		if got := count(t, s, `SELECT COUNT(*) FROM `+table+` WHERE site_id = ?`, a.ID); got != 0 {
 			t.Errorf("deleted site kept %d %s", got, table)
 		}

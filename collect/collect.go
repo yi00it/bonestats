@@ -363,8 +363,7 @@ func (c *Collector) handle(ctx context.Context, j job) error {
 		l := store.Leave{SiteID: site.ID, Visitor: visitor, Time: now, Path: path, Scroll: scroll, Engaged: engaged}
 		if v := p.Vitals; v != nil {
 			l.Vitals = &store.Vitals{
-				Device: device,
-				LCP:    clamp(v.LCP, 0, 120000), CLS: clamp(v.CLS, 0, 100), INP: clamp(v.INP, 0, 120000),
+				LCP: clamp(v.LCP, 0, 120000), CLS: clamp(v.CLS, 0, 100), INP: clamp(v.INP, 0, 120000),
 				FCP: clamp(v.FCP, 0, 120000), TTFB: clamp(v.TTFB, 0, 120000),
 			}
 		}

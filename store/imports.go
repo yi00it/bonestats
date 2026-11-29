@@ -275,8 +275,8 @@ func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) error {
 			b, _ := json.Marshal(e.Props)
 			props = string(b)
 		}
-		if _, err := tx.ExecContext(w.ctx, `INSERT INTO events(site_id, ts, visitor, session_id, name, path, props, engaged)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`, w.siteID, e.Time.Unix(), v.Visitor, sid, e.Name, e.Path, props, e.Engaged); err != nil {
+		if _, err := tx.ExecContext(w.ctx, `INSERT INTO events(site_id, ts, session_id, name, path, props, engaged)
+			VALUES(?, ?, ?, ?, ?, ?, ?)`, w.siteID, e.Time.Unix(), sid, e.Name, e.Path, props, e.Engaged); err != nil {
 			return err
 		}
 	}

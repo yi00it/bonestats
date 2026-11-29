@@ -300,7 +300,7 @@ func (s *Store) breakdown(ctx context.Context, q Query, dim string, limit int) (
 	order := "3 DESC, 4 DESC" // by visitors
 	if dim == "page" {
 		from, a := q.eventScope()
-		native = `SELECT e.path AS c1, '' AS c2, COUNT(DISTINCT e.visitor) AS c3, COUNT(*) AS c4,
+		native = `SELECT e.path AS c1, '' AS c2, COUNT(DISTINCT s.visitor) AS c3, COUNT(*) AS c4,
 			SUM(e.engaged) AS c5, COUNT(e.engaged) AS c6, SUM(e.scroll) AS c7, COUNT(e.scroll) AS c8 ` +
 			from + ` AND e.name = 'pageview' GROUP BY e.path`
 		args = a
@@ -399,7 +399,7 @@ func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
 		cond, cargs := GoalCond(g, "e")
 		st := GoalStat{Goal: g}
 		var rev sql.NullFloat64
-		err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(DISTINCT e.visitor), COUNT(*), SUM(e.revenue) `+from+` AND `+cond,
+		err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.visitor), COUNT(*), SUM(e.revenue) `+from+` AND `+cond,
 			append(append([]any{}, args...), cargs...)...).Scan(&st.Visitors, &st.Count, &rev)
 		if err != nil {
 			return nil, err
@@ -445,7 +445,7 @@ func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
 // CustomEvents lists all custom events, configured as goals or not.
 func (s *Store) CustomEvents(ctx context.Context, q Query, limit int) ([]Row, error) {
 	from, args := q.eventScope()
-	query := `SELECT e.name AS c1, COUNT(DISTINCT e.visitor) AS c2, COUNT(*) AS c3 ` + from + ` AND e.name <> 'pageview' GROUP BY e.name`
+	query := `SELECT e.name AS c1, COUNT(DISTINCT s.visitor) AS c2, COUNT(*) AS c3 ` + from + ` AND e.name <> 'pageview' GROUP BY e.name`
 	if q.withImported() {
 		query = `SELECT c1, SUM(c2), SUM(c3) FROM (SELECT * FROM (` + query + `)
 			UNION ALL SELECT value, SUM(visitors), SUM(count) FROM imported
@@ -495,7 +495,7 @@ func (s *Store) PropValues(ctx context.Context, q Query, key string, limit int) 
 	}
 	path := `$."` + key + `"`
 	from, args := q.propScope()
-	rows, err := s.rows(ctx, `SELECT CAST(json_extract(e.props, ?) AS TEXT) AS v, COUNT(DISTINCT e.visitor), COUNT(*) `+from+`
+	rows, err := s.rows(ctx, `SELECT CAST(json_extract(e.props, ?) AS TEXT) AS v, COUNT(DISTINCT s.visitor), COUNT(*) `+from+`
 		AND v IS NOT NULL GROUP BY v ORDER BY 2 DESC, 3 DESC LIMIT ?`,
 		append(append([]any{path}, args...), limit)...)
 	if err != nil {
@@ -637,30 +637,50 @@ type PageVitals struct {
 	P75     map[string]*float64
 }
 
-// vitalsScope applies the filters to the page loads. Page and device are
-// stored with the vitals; every other filter goes through the visit of the
-// load's pageview, so it leaves out vitals stored before they were linked
-// to one.
+// vitalsScope is the FROM/WHERE over the page loads with vitals, as rows
+// v(path, lcp, cls, inp, fcp, ttfb), CLS as stored divided back. The page
+// filter applies to the load's own path, every other filter to its visit.
+// Vitals that older versions stored without a pageview have only a path and
+// a device, so they are left out by any other filter.
 func (q Query) vitalsScope() (string, []any) {
-	where := `FROM vitals v LEFT JOIN events e ON e.id = v.event_id LEFT JOIN sessions s ON s.id = e.session_id
-		WHERE v.site_id = ? AND v.ts >= ? AND v.ts < ?`
+	// Vitals are only stored on pageviews of visits that count, so the
+	// visit is only joined for its filters.
+	loads := `SELECT e.path, e.lcp, e.cls / 1000.0 AS cls, e.inp, e.fcp, e.ttfb FROM events e %s
+		WHERE e.site_id = ? AND e.ts >= ? AND e.ts < ? AND e.name = 'pageview'
+		AND (e.lcp IS NOT NULL OR e.cls IS NOT NULL OR e.inp IS NOT NULL OR e.fcp IS NOT NULL OR e.ttfb IS NOT NULL)`
 	args := []any{q.SiteID, q.From.Unix(), q.To.Unix()}
+	unlinked := `SELECT u.path, u.lcp, u.cls / 1000.0, u.inp, u.fcp, u.ttfb FROM vitals_unlinked u
+		WHERE u.site_id = ? AND u.ts >= ? AND u.ts < ?`
+	uargs := []any{q.SiteID, q.From.Unix(), q.To.Unix()}
 	var rest []Filter
+	withUnlinked := true
 	for _, f := range q.Filters {
 		switch f.Dim {
 		case "page":
-			where += " AND " + opCond("v.path", f.Op)
+			loads += " AND " + opCond("e.path", f.Op)
 			args = append(args, f.Value)
+			unlinked += " AND " + opCond("u.path", f.Op)
+			uargs = append(uargs, f.Value)
 		case "device":
-			where += " AND " + opCond("v.device", f.Op)
-			args = append(args, f.Value)
+			rest = append(rest, f)
+			unlinked += " AND " + opCond("u.device", f.Op)
+			uargs = append(uargs, f.Value)
 		default:
 			rest = append(rest, f)
+			withUnlinked = false
 		}
+	}
+	join := ""
+	if len(rest) > 0 {
+		join = "JOIN sessions s ON s.id = e.session_id"
 	}
 	q.Filters = rest
 	c, a := q.conds(false)
-	return where + c, append(args, a...)
+	loads, args = fmt.Sprintf(loads, join)+c, append(args, a...)
+	if withUnlinked {
+		loads, args = loads+" UNION ALL "+unlinked, append(args, uargs...)
+	}
+	return `FROM (` + loads + `) v WHERE TRUE`, args
 }
 
 // VitalsSummary returns the 75th percentile of each metric (the value Google

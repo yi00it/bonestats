@@ -201,6 +201,7 @@ func TestMigrateV4(t *testing.T) {
 		Visit: Visit{Referrer: "google.com.tr", Channel: "Organic Search"}})
 	view(t, s, Event{SiteID: site.ID, Time: t0, Visitor: 3, Name: "pageview", Path: "/",
 		Visit: Visit{UTMSource: "newsletter", UTMMedium: "email", Channel: "Email"}})
+	downgradeToV8(t, s)
 	for _, q := range []string{`UPDATE sessions SET entry_path = '/yaz%C4%B1l%C4%B1m' WHERE visitor = 1`,
 		`ALTER TABLE sessions DROP COLUMN engaged`, `DROP INDEX vitals_event`, `ALTER TABLE vitals DROP COLUMN event_id`,
 		`PRAGMA user_version = 4`} {

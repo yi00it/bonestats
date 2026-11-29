@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -29,7 +31,7 @@ const SessionTimeout = 30 * time.Minute
 // the browser reports any time on it; their visits are kept but never shown.
 const MinEngaged = time.Second
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 // Store uses three pools: db, the single writer; rdb, read-only connections
 // for dashboard queries; and cdb, read-only connections for the collector.
@@ -94,41 +96,45 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS sessions_visitor ON sessions(site_id, visitor, last_seen);
 CREATE INDEX IF NOT EXISTS sessions_site_started ON sessions(site_id, started_at);
 
--- One row per pageview or custom event.
+-- One row per pageview or custom event. The visitor is the session's.
+-- A pageview carries its page load's Core Web Vitals, NULL = not reported:
+-- whole milliseconds, CLS in thousandths. SQLite stores small integers in
+-- 1 to 3 bytes.
 CREATE TABLE IF NOT EXISTS events (
 	id         INTEGER PRIMARY KEY,
 	site_id    INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
 	ts         INTEGER NOT NULL,
-	visitor    INTEGER NOT NULL,
 	session_id INTEGER NOT NULL,
 	name       TEXT NOT NULL,  -- 'pageview' or a custom event name
 	path       TEXT NOT NULL,
 	props      TEXT,           -- JSON object of string values (custom events)
 	revenue    REAL,           -- amount in the goal's currency
 	scroll     INTEGER,        -- max scroll depth in percent (pageviews)
-	engaged    INTEGER         -- visible time on the page in ms (pageviews)
+	engaged    INTEGER,        -- visible time on the page in ms (pageviews)
+	lcp        INTEGER,
+	cls        INTEGER,
+	inp        INTEGER,
+	fcp        INTEGER,
+	ttfb       INTEGER
 );
 CREATE INDEX IF NOT EXISTS events_site_ts ON events(site_id, ts);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id);
 
--- Core Web Vitals, one row per page load. NULL = metric not reported.
--- event_id is the load's pageview, so a later report from the same load
--- updates its row and the row can be filtered by the visit's attributes.
-CREATE TABLE IF NOT EXISTS vitals (
-	id       INTEGER PRIMARY KEY,
-	site_id  INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
-	ts       INTEGER NOT NULL,
-	path     TEXT NOT NULL,
-	device   TEXT NOT NULL DEFAULT '',
-	lcp      REAL,
-	cls      REAL,
-	inp      REAL,
-	fcp      REAL,
-	ttfb     REAL,
-	event_id INTEGER
+-- Vitals that versions before 0.9 stored without linking them to a
+-- pageview. Nothing adds to it; it shrinks as retention removes old data.
+CREATE TABLE IF NOT EXISTS vitals_unlinked (
+	id      INTEGER PRIMARY KEY,
+	site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+	ts      INTEGER NOT NULL,
+	path    TEXT NOT NULL,
+	device  TEXT NOT NULL DEFAULT '',
+	lcp     INTEGER,
+	cls     INTEGER,
+	inp     INTEGER,
+	fcp     INTEGER,
+	ttfb    INTEGER
 );
-CREATE INDEX IF NOT EXISTS vitals_site_ts ON vitals(site_id, ts);
-CREATE UNIQUE INDEX IF NOT EXISTS vitals_event ON vitals(event_id);
+CREATE INDEX IF NOT EXISTS vitals_unlinked_site_ts ON vitals_unlinked(site_id, ts);
 
 -- A goal is either a custom event name or a pageview path pattern (* = any).
 CREATE TABLE IF NOT EXISTS goals (
@@ -353,9 +359,86 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS sessions_import ON sessions(import_id) WHERE import_id IS NOT NULL`); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
-	return err
+	shrunk, err := s.migrateV8(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return err
+	}
+	if shrunk {
+		// Give the freed pages back to the file system. It needs free disk
+		// space for a copy of the database; without it the file just keeps
+		// its size and reuses the pages.
+		log.Printf("store: compacting the database")
+		start := time.Now()
+		if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+			log.Printf("store: compacting failed, the database keeps its size: %v", err)
+		} else {
+			log.Printf("store: compacted in %v", time.Since(start).Round(time.Second))
+		}
+	}
+	return nil
 }
+
+// migrateV8 moves each page load's vitals onto its pageview and drops the
+// visitor hash from events, where the session already has it. It reports
+// whether it changed anything. A database that a newer version created has
+// neither the vitals table nor events.visitor, so it is checked by shape.
+func (s *Store) migrateV8(ctx context.Context) (bool, error) {
+	has := func(q string, args ...any) (bool, error) {
+		var n int
+		err := s.db.QueryRowContext(ctx, q, args...).Scan(&n)
+		return n > 0, err
+	}
+	vitals, err := has(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vitals'`)
+	if err != nil {
+		return false, err
+	}
+	visitor, err := has(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'visitor'`)
+	if err != nil {
+		return false, err
+	}
+	if !vitals && !visitor {
+		return false, nil
+	}
+	log.Printf("store: upgrading the database to version %d; this can take a few minutes on a large one", schemaVersion)
+	for _, m := range VitalMetrics {
+		if err := s.addColumn(ctx, "events", m, "INTEGER"); err != nil {
+			return false, err
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var stmts []string
+	if vitals {
+		stmts = append(stmts,
+			`UPDATE events SET lcp = `+vitalInt("v.lcp")+`, cls = `+vitalInt("v.cls * 1000")+`, inp = `+vitalInt("v.inp")+`,
+				fcp = `+vitalInt("v.fcp")+`, ttfb = `+vitalInt("v.ttfb")+`
+			 FROM vitals v WHERE v.event_id = events.id`,
+			`INSERT INTO vitals_unlinked(site_id, ts, path, device, lcp, cls, inp, fcp, ttfb)
+			 SELECT site_id, ts, path, device, `+vitalInt("lcp")+`, `+vitalInt("cls * 1000")+`, `+vitalInt("inp")+`,
+				`+vitalInt("fcp")+`, `+vitalInt("ttfb")+`
+			 FROM vitals v WHERE v.event_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e WHERE e.id = v.event_id)
+			 ORDER BY v.id`,
+			`DROP TABLE vitals`)
+	}
+	if visitor {
+		stmts = append(stmts, `ALTER TABLE events DROP COLUMN visitor`)
+	}
+	for _, q := range stmts {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return false, fmt.Errorf("%s: %w", strings.Join(strings.Fields(q)[0:3], " "), err)
+		}
+	}
+	return true, tx.Commit()
+}
+
+// vitalInt rounds a vitals value to the integer it is stored as.
+func vitalInt(expr string) string { return `CAST(ROUND(` + expr + `) AS INTEGER)` }
 
 // migrateV1 moves visit attributes from events onto sessions.
 func (s *Store) migrateV1(ctx context.Context) error {
@@ -612,7 +695,7 @@ func (s *Store) AddSite(ctx context.Context, domain string) error {
 func (s *Store) DeleteSite(ctx context.Context, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM events WHERE id IN (SELECT id FROM events WHERE site_id = ? LIMIT ?)`,
-		`DELETE FROM vitals WHERE id IN (SELECT id FROM vitals WHERE site_id = ? LIMIT ?)`,
+		`DELETE FROM vitals_unlinked WHERE id IN (SELECT id FROM vitals_unlinked WHERE site_id = ? LIMIT ?)`,
 		`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE site_id = ? LIMIT ?)`,
 		`DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE site_id = ? LIMIT ?)`,
 	} {
@@ -706,9 +789,9 @@ func (s *Store) RecordEvent(ctx context.Context, e Event) error {
 		props = string(b)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO events(site_id, ts, visitor, session_id, name, path, props, revenue)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.SiteID, now, e.Visitor, sessionID, e.Name, e.Path, props, e.Revenue); err != nil {
+		INSERT INTO events(site_id, ts, session_id, name, path, props, revenue)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		e.SiteID, now, sessionID, e.Name, e.Path, props, e.Revenue); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -795,33 +878,29 @@ func (s *Store) RecordLeave(ctx context.Context, l Leave) (bool, error) {
 	// Vitals only count for a page load that belongs to a counted visit. A
 	// later report of the same load replaces the values it measured again.
 	if v := l.Vitals; v != nil && human {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO vitals(site_id, ts, path, device, lcp, cls, inp, fcp, ttfb, event_id)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(event_id) DO UPDATE SET lcp = COALESCE(excluded.lcp, lcp), cls = COALESCE(excluded.cls, cls),
-				inp = COALESCE(excluded.inp, inp), fcp = COALESCE(excluded.fcp, fcp), ttfb = COALESCE(excluded.ttfb, ttfb)`,
-			l.SiteID, now, l.Path, v.Device, v.LCP, v.CLS, v.INP, v.FCP, v.TTFB, eventID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE events SET lcp = COALESCE(?1, lcp), cls = COALESCE(?2, cls),
+				inp = COALESCE(?3, inp), fcp = COALESCE(?4, fcp), ttfb = COALESCE(?5, ttfb)
+			WHERE id = ?6`,
+			roundVital(v.LCP, 1), roundVital(v.CLS, 1000), roundVital(v.INP, 1), roundVital(v.FCP, 1), roundVital(v.TTFB, 1),
+			eventID); err != nil {
 			return false, err
 		}
 	}
 	return human, tx.Commit()
 }
 
+// Vitals are a page load's Core Web Vitals: milliseconds, CLS unitless. nil
+// = not reported.
 type Vitals struct {
-	SiteID                   int64
-	Time                     time.Time
-	Path                     string
-	Device                   string
 	LCP, CLS, INP, FCP, TTFB *float64
 }
 
-// RecordVitals stores vitals that belong to no recorded pageview.
-func (s *Store) RecordVitals(ctx context.Context, v Vitals) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO vitals(site_id, ts, path, device, lcp, cls, inp, fcp, ttfb)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		v.SiteID, v.Time.Unix(), v.Path, v.Device, v.LCP, v.CLS, v.INP, v.FCP, v.TTFB)
-	return err
+// roundVital is v as stored: v*scale as a whole number, NULL for nil.
+func roundVital(v *float64, scale float64) any {
+	if v == nil {
+		return nil
+	}
+	return int64(math.Round(*v * scale))
 }
 
 // ---- goals & funnels ----
@@ -1085,7 +1164,7 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 		// started_at finds every candidate.
 		for _, q := range []string{
 			`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE site_id = ?1 AND started_at < ?2 AND last_seen < ?2 LIMIT ?3)`,
-			`DELETE FROM vitals WHERE id IN (SELECT id FROM vitals WHERE site_id = ?1 AND ts < ?2 LIMIT ?3)`,
+			`DELETE FROM vitals_unlinked WHERE id IN (SELECT id FROM vitals_unlinked WHERE site_id = ?1 AND ts < ?2 LIMIT ?3)`,
 			`DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE site_id = ?1 AND ts < ?2 LIMIT ?3)`,
 		} {
 			if _, err := s.deleteChunks(ctx, q, site.ID, cut); err != nil {
