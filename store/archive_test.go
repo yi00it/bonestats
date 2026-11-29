@@ -137,6 +137,10 @@ func TestArchive(t *testing.T) {
 	if first, ok := s.FirstVisit(ctx, site.ID); !ok || first.Before(start) || first.After(start.Add(24*time.Hour)) {
 		t.Errorf("first visit %v, %v", first, ok)
 	}
+	// Imports still stop before the first day bonestats recorded.
+	if native, ok, err := s.NativeStart(ctx, site.ID); err != nil || !ok || native.Unix() != before[0].start {
+		t.Errorf("native start %v, %v, %v; want %v", native, ok, err, time.Unix(before[0].start, 0))
+	}
 
 	// Retention reaches into segments: half of the 2nd goes.
 	cut := time.Date(2026, 3, 2, 12, 0, 0, 0, berlin).Unix()

@@ -213,20 +213,23 @@ func insertSegment(ctx context.Context, tx *sql.Tx, siteID int64, day string, vi
 	}
 
 	first, last := visits[0].start, int64(math.MinInt64)
-	var firstHuman sql.NullInt64
+	var firstHuman, firstNative sql.NullInt64
 	for _, v := range visits {
 		first, last = min(first, v.start), max(last, v.lastSeen)
 		if v.human && !firstHuman.Valid {
 			firstHuman = sql.NullInt64{Int64: v.start, Valid: true}
+		}
+		if v.importID == 0 && !firstNative.Valid {
+			firstNative = sql.NullInt64{Int64: v.start, Valid: true}
 		}
 	}
 	for _, e := range events {
 		first, last = min(first, e.ts), max(last, e.ts)
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO segments(site_id, day, first, last, visits, events, first_human, format, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-		siteID, day, first, last, len(visits), len(events), firstHuman, segmentFormat, time.Now().Unix()).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO segments(site_id, day, first, last, visits, events, first_human, first_native, format, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		siteID, day, first, last, len(visits), len(events), firstHuman, firstNative, segmentFormat, time.Now().Unix()).Scan(&id); err != nil {
 		return err
 	}
 	for name, b := range blobs {

@@ -113,7 +113,9 @@ func (s *Store) deleteImportedVisits(ctx context.Context, importID int64, n int)
 // itself started. Imports stop before it, so no day is counted twice.
 func (s *Store) NativeStart(ctx context.Context, siteID int64) (time.Time, bool, error) {
 	var ts sql.NullInt64
-	err := s.rdb.QueryRowContext(ctx, `SELECT MIN(started_at) FROM sessions WHERE site_id = ? AND import_id IS NULL`, siteID).Scan(&ts)
+	err := s.rdb.QueryRowContext(ctx, `SELECT MIN(t) FROM (
+		SELECT MIN(started_at) AS t FROM sessions WHERE site_id = ?1 AND import_id IS NULL
+		UNION ALL SELECT MIN(first_native) FROM segments WHERE site_id = ?1)`, siteID).Scan(&ts)
 	return time.Unix(ts.Int64, 0), ts.Valid, err
 }
 

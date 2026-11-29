@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS segments (
 	visits      INTEGER NOT NULL,
 	events      INTEGER NOT NULL,
 	first_human INTEGER,          -- start of the first visit that counts
+	first_native INTEGER,         -- start of the first visit not imported
 	format      INTEGER NOT NULL,
 	created_at  INTEGER NOT NULL
 );
