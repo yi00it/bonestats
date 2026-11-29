@@ -63,7 +63,7 @@ func main() {
 		dbPath        = flag.String("db", env("BONESTATS_DB", "bonestats.db"), "SQLite database file")
 		geoPath       = flag.String("geoip", env("BONESTATS_GEOIP", ""), "optional DB-IP/MaxMind country .mmdb file")
 		retention     = flag.Int("retention", retentionDefault, "delete data older than this many days (0 = keep forever)")
-		cacheMB       = flag.Int("cache", cacheDefault, "megabytes of archived days the dashboard keeps in memory")
+		cacheMB       = flag.Int("cache", cacheDefault, "megabytes of archived days the dashboard keeps in memory, and as much again for results")
 		tz            = flag.String("tz", env("BONESTATS_TZ", "Local"), "timezone for days in the dashboard, e.g. Europe/Berlin")
 		proxyHeader   = flag.String("proxy-header", env("BONESTATS_PROXY_HEADER", ""), "header your reverse proxy sets to the client IP, e.g. X-Forwarded-For or X-Real-IP")
 		trustProxy    = flag.Bool("trust-proxy", trustProxyDefault, "deprecated: same as -proxy-header X-Forwarded-For")
@@ -95,7 +95,10 @@ func main() {
 		log.Fatalf("timezone: %v", err)
 	}
 
+	// The columns of archived days, and as much again for the results
+	// computed from them.
 	store.SegmentCacheSize = int64(*cacheMB) << 20
+	store.MemoSize = int64(*cacheMB) << 20
 	// Collect garbage harder before the process outgrows what it keeps:
 	// the cache, today's visits and a dashboard's work. GOMEMLIMIT wins.
 	if os.Getenv("GOMEMLIMIT") == "" {

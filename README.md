@@ -110,7 +110,7 @@ Add-ons are opt-in via the script name: `bs.outbound.js` tracks clicks to other 
 | `BONESTATS_GEOIP` / `-geoip` | (off) | Path to a country `.mmdb` (DB-IP Lite or MaxMind) |
 | `BONESTATS_RETENTION_DAYS` / `-retention` | `365` | Delete data older than N days (`0` = keep forever) |
 | `BONESTATS_TZ` / `-tz` | `Local` | Timezone for dashboard days, e.g. `Europe/Berlin` |
-| `BONESTATS_CACHE_MB` / `-cache` | `256` | Memory for archived days the dashboard has read recently (see [Storage](#storage)). Raise it if dashboards of a busy site over long ranges are slow. |
+| `BONESTATS_CACHE_MB` / `-cache` | `256` | Memory for archived days the dashboard has read recently, and as much again for what it computed from them (see [Storage](#storage)). Raise it if dashboards of a busy site over long ranges, or with filters, are slow. |
 | `BONESTATS_PROXY_HEADER` / `-proxy-header` | (off) | Behind a reverse proxy: the header it sets to the client's IP, e.g. `X-Forwarded-For` (the last entry is used, the one the proxy appended) or `X-Real-IP`. Only that header is read. See [Production deployment](#production-deployment). |
 | `BONESTATS_TRUST_PROXY` / `-trust-proxy` | `false` | Deprecated, same as `BONESTATS_PROXY_HEADER=X-Forwarded-For`. |
 | `BONESTATS_ALLOW_HTTP` / `-allow-http` | `false` | Allow logging in over plain HTTP from hosts other than `localhost`. Only for a trusted private network: the password and login cookie are sent unencrypted. |
@@ -156,7 +156,9 @@ Per page load: Core Web Vitals (LCP, INP, CLS, FCP, TTFB). A visit ends after 30
 
 ## Storage
 
-Everything lives in the one SQLite file. Today's visits are rows, as they can still change. Half an hour after midnight (in `BONESTATS_TZ`) the day before is moved into a segment: its visits and events column by column, each column compressed, with strings stored once per day. That takes about 40 bytes per visit instead of about 600, and the dashboard reads only the columns it needs, so a month of a busy site loads in a fraction of a second. Each day is moved in one transaction and checked against its rows before they are deleted.
+Everything lives in the one SQLite file. Today's visits are rows, as they can still change; the server also keeps the last two days in memory, column by column, and reloads a visit from its row whenever a beacon changes it. Half an hour after midnight (in `BONESTATS_TZ`) the day before is moved into a segment: its visits and events column by column, each column compressed, with strings stored once per day. That takes 40 to 60 bytes per visit instead of about 600, and the dashboard reads only the columns it needs. Each day is moved in one transaction and checked against its rows before they are deleted; beacons are stored meanwhile.
+
+A past day can no longer change, so what the dashboard computes from it is kept in memory as well, and a load only scans today and the days its range cuts. After a start, and after each day is archived, the server computes every site's default dashboard in the background. Measured on a site of 100,000 visits a day (3 million in 30 days) on 2 cores: the 30-day dashboard loads in 0.3 to 0.5 s, 7 days in 0.1 s, today in under 0.5 s; with a new filter the 30-day view takes 3 to 4.5 s, then 0.1 s on refresh. That took about 1 GB of memory with the default `BONESTATS_CACHE_MB`; a smaller value trades memory for slower loads.
 
 The first start after upgrading to 0.9 moves every past day, which takes about a minute per million visits; the dashboard works meanwhile. The file is then compacted once, which needs free disk space for a copy of what is left.
 
