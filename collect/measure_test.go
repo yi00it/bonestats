@@ -134,6 +134,7 @@ func (s *testSite) read(ip, ua, pageview string) {
 		r.Header.Set("User-Agent", ua)
 		r.RemoteAddr = ip + ":5000"
 		s.c.ServeHTTP(httptest.NewRecorder(), r)
+		s.c.Flush()
 	}
 }
 

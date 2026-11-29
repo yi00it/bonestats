@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -44,8 +45,21 @@ type Collector struct {
 	// or Do Not Track, instead of dropping their events.
 	IgnorePrivacySignals bool
 
+	// QueueSize is how many beacons may wait to be stored while the
+	// database is busy; 0 means DefaultQueueSize.
+	QueueSize int
+
 	limitOnce sync.Once
 	limiter   *rateLimiter
+
+	startOnce sync.Once
+	qmu       sync.RWMutex // held to send on queue; closed under the write lock
+	queue     chan job
+	closed    bool
+	done      chan struct{} // closed when the writer has stopped
+	dropMu    sync.Mutex
+	dropped   int // beacons dropped since the last log line
+	dropLog   time.Time
 
 	mu      sync.Mutex
 	saltDay string
@@ -53,6 +67,7 @@ type Collector struct {
 	// The salt of the day that just ended, kept in memory only and for one
 	// session timeout, so a visit in progress at midnight isn't cut in two.
 	prevSalt  []byte
+	prevDay   string // the day of prevSalt
 	prevUntil time.Time
 }
 
@@ -151,18 +166,171 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&p); err != nil {
 		return
 	}
-	// Beacons sent while a page unloads often disconnect before the reply;
-	// that must not cancel the write.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-	defer cancel()
-	if err := c.handle(ctx, r, ip, ua, p); err != nil && !errors.Is(err, errDropped) {
-		log.Printf("collect: %v", err)
+	// Stored by the writer, not here: a busy database delays the beacon
+	// instead of losing it, and a page that closes before the reply loses
+	// nothing either.
+	c.enqueue(job{at: time.Now(), ip: ip, ua: ua, origin: r.Header.Get("Origin"), p: p})
+}
+
+// ---- the write queue ----
+
+// DefaultQueueSize holds a few minutes of beacons of a busy server.
+const DefaultQueueSize = 50_000
+
+var (
+	// enqueueWait is how long a beacon waits for room in a full queue.
+	enqueueWait = 10 * time.Second
+	// writeTimeout bounds one attempt to store a beacon.
+	writeTimeout = 30 * time.Second
+	// maxRetryDelay caps the wait between attempts.
+	maxRetryDelay = 5 * time.Second
+)
+
+// otherAttempts is how often a write that failed for another reason than a
+// busy database (see store.Transient) is tried before the beacon is
+// dropped, so one beacon that can't be stored doesn't hold up the rest.
+const otherAttempts = 3
+
+// job is a beacon as it arrived. Everything that depends on the database,
+// even reads, happens in the writer.
+type job struct {
+	at      time.Time
+	ip      netip.Addr
+	ua      string
+	origin  string
+	p       payload
+	flushed chan struct{} // set for Flush's marker, which stores nothing
+}
+
+func (c *Collector) start() {
+	c.startOnce.Do(func() {
+		n := c.QueueSize
+		if n <= 0 {
+			n = DefaultQueueSize
+		}
+		c.queue, c.done = make(chan job, n), make(chan struct{})
+		go c.writer()
+	})
+}
+
+// enqueue hands a beacon to the writer. When the queue is full it waits up
+// to enqueueWait for room, and only then drops the beacon.
+func (c *Collector) enqueue(j job) bool {
+	c.start()
+	c.qmu.RLock()
+	defer c.qmu.RUnlock()
+	if c.closed {
+		// Only during shutdown, after the HTTP server stopped taking
+		// requests.
+		log.Print("collect: dropped a beacon that arrived during shutdown")
+		return false
+	}
+	select {
+	case c.queue <- j:
+		return true
+	default:
+	}
+	t := time.NewTimer(enqueueWait)
+	defer t.Stop()
+	select {
+	case c.queue <- j:
+		return true
+	case <-t.C:
+		c.drop()
+		return false
+	}
+}
+
+// drop counts a beacon that couldn't be queued and logs at most once a
+// minute, so a flood doesn't fill the log.
+func (c *Collector) drop() {
+	c.dropMu.Lock()
+	defer c.dropMu.Unlock()
+	c.dropped++
+	if now := time.Now(); now.Sub(c.dropLog) >= time.Minute {
+		log.Printf("collect: the write queue is full: dropped %d beacons", c.dropped)
+		c.dropped, c.dropLog = 0, now
+	}
+}
+
+// writer stores the queued beacons in the order they arrived, so a page's
+// leave beacon always follows its pageview.
+func (c *Collector) writer() {
+	defer close(c.done)
+	for j := range c.queue {
+		if j.flushed != nil {
+			close(j.flushed)
+			continue
+		}
+		c.store(j)
+	}
+}
+
+// store writes one beacon, trying again while the database is busy. The
+// queue waits meanwhile, which keeps the order.
+func (c *Collector) store(j job) {
+	delay := 100 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+		err := c.handle(ctx, j)
+		cancel()
+		if err == nil || errors.Is(err, errDropped) {
+			if attempt > 1 {
+				log.Printf("collect: stored a beacon after %d attempts", attempt)
+			}
+			return
+		}
+		if !store.Transient(err) && attempt >= otherAttempts {
+			log.Printf("collect: dropped a beacon after %d attempts: %v", attempt, err)
+			return
+		}
+		if attempt == 1 || attempt%10 == 0 {
+			log.Printf("collect: storing a beacon failed (attempt %d, %d more waiting), trying again: %v", attempt, len(c.queue), err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, maxRetryDelay)
+	}
+}
+
+// Flush waits until every beacon received before the call is stored or
+// dropped.
+func (c *Collector) Flush() {
+	c.start()
+	done := make(chan struct{})
+	c.qmu.RLock()
+	if c.closed {
+		c.qmu.RUnlock()
+		<-c.done
+		return
+	}
+	c.queue <- job{flushed: done}
+	c.qmu.RUnlock()
+	<-done
+}
+
+// Close stops accepting beacons and waits until the queued ones are
+// stored, or ctx ends. Call it after the HTTP server has shut down, before
+// closing the store.
+func (c *Collector) Close(ctx context.Context) error {
+	c.start()
+	c.qmu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.queue)
+	}
+	c.qmu.Unlock()
+	select {
+	case <-c.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%d beacons were not stored: %w", len(c.queue), ctx.Err())
 	}
 }
 
 var errDropped = errors.New("dropped")
 
-func (c *Collector) handle(ctx context.Context, r *http.Request, ip netip.Addr, ua string, p payload) error {
+func (c *Collector) handle(ctx context.Context, j job) error {
+	ip, ua, p := j.ip, j.ua, j.p
 	domain := store.NormalizeDomain(p.Domain)
 	st, site, err := c.sites().Site(ctx, domain)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -170,11 +338,13 @@ func (c *Collector) handle(ctx context.Context, r *http.Request, ip netip.Addr, 
 	} else if err != nil {
 		return err
 	}
-	if !originAllowed(r.Header.Get("Origin"), domain) {
+	if !originAllowed(j.origin, domain) {
 		return errDropped
 	}
 
-	now := time.Now()
+	// When the beacon arrived, not when it is stored: the queue may have
+	// waited.
+	now := j.at
 	visitor, err := c.visitor(ctx, st, site.ID, now, domain, ip, ua)
 	if err != nil {
 		return err
@@ -193,8 +363,7 @@ func (c *Collector) handle(ctx context.Context, r *http.Request, ip netip.Addr, 
 		l := store.Leave{SiteID: site.ID, Visitor: visitor, Time: now, Path: path, Scroll: scroll, Engaged: engaged}
 		if v := p.Vitals; v != nil {
 			l.Vitals = &store.Vitals{
-				Device: device,
-				LCP:    clamp(v.LCP, 0, 120000), CLS: clamp(v.CLS, 0, 100), INP: clamp(v.INP, 0, 120000),
+				LCP: clamp(v.LCP, 0, 120000), CLS: clamp(v.CLS, 0, 100), INP: clamp(v.INP, 0, 120000),
 				FCP: clamp(v.FCP, 0, 120000), TTFB: clamp(v.TTFB, 0, 120000),
 			}
 		}
@@ -325,6 +494,16 @@ func (c *Collector) dailySalt(ctx context.Context, now time.Time) (salt, prev []
 	day := local.Format("2006-01-02")
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if day < c.saltDay {
+		// The beacon arrived before midnight and waited in the queue. Its
+		// day's salt is kept in memory for a while (see forget); later, the
+		// beacon counts under today's. Asking the store for an old day's
+		// salt would replace today's.
+		if c.prevSalt != nil && day == c.prevDay {
+			return c.prevSalt, nil, nil
+		}
+		return c.salt, nil, nil
+	}
 	if c.saltDay != day {
 		salt, err := c.salts().DailySalt(ctx, day)
 		if err != nil {
@@ -345,9 +524,9 @@ func (c *Collector) dailySalt(ctx context.Context, now time.Time) (salt, prev []
 // the previous one if that day was yesterday. The caller holds c.mu.
 func (c *Collector) forget(local time.Time) {
 	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
-	c.prevSalt, c.prevUntil = nil, time.Time{}
+	c.prevSalt, c.prevDay, c.prevUntil = nil, "", time.Time{}
 	if c.salt != nil && c.saltDay == midnight.AddDate(0, 0, -1).Format("2006-01-02") {
-		c.prevSalt, c.prevUntil = c.salt, midnight.Add(store.SessionTimeout)
+		c.prevSalt, c.prevDay, c.prevUntil = c.salt, c.saltDay, midnight.Add(store.SessionTimeout)
 	}
 	c.saltDay, c.salt = "", nil
 }
@@ -364,7 +543,7 @@ func (c *Collector) RotateSalt(ctx context.Context, now time.Time) error {
 		c.forget(local)
 	}
 	if !now.Before(c.prevUntil) {
-		c.prevSalt, c.prevUntil = nil, time.Time{}
+		c.prevSalt, c.prevDay, c.prevUntil = nil, "", time.Time{}
 	}
 	c.mu.Unlock()
 	return c.salts().PurgeSalts(ctx, day)

@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -227,8 +228,14 @@ type shared struct {
 
 // renderDashboard serves the dashboard, or with sh, a shared link's
 // read-only view of one site.
+// dashboardTimeout is as long as the server waits to write a response
+// (main's WriteTimeout): a dashboard not done by then can't be sent, and
+// would hold its snapshot and the cores for nothing.
+const dashboardTimeout = 30 * time.Second
+
 func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *store.Store, sh *shared) {
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), dashboardTimeout)
+	defer cancel()
 	qs := r.URL.Query()
 	base := "/"
 	if sh != nil {
@@ -280,25 +287,107 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		chips = append(chips, chip{f.Dim, d.Label, opLabels[f.Op], f.Value, n.RemoveFilter(i)})
 	}
 
-	d := &dashData{ctx: ctx, st: st, q: q, n: n}
-
-	// KPIs, compared with the previous period up to the same point in time.
-	summary := d.summary(q)
+	// Every query starts at once, in one pass: they read the same days, and
+	// go through them together, so each day is read and unpacked once for
+	// all of them (and every core is used).
+	ctx, endPass, err := st.WithPass(ctx, site.ID)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	defer endPass()
+	d := &dashData{ctx: ctx, st: st, q: q, n: n, rowsOf: map[string]func() ([]store.Row, error){}}
 	compare := qs.Get("compare")
 	if qs.Get("range") == "all" {
 		compare = "off" // nothing exists before the first visit
 	}
 	pFrom, pTo, prevLabel, comparing := previous(compare, from, to)
-	var prevSummary store.Summary
-	pq := q
+	pq, kq := q, q
 	if comparing {
 		pq.From, pq.To = pFrom, pTo
-		kq := pq
+		kq = pq
 		if to.After(now) {
 			kq.To = pFrom.Add(now.Sub(from))
 		}
-		prevSummary = d.summary(kq)
 	}
+	summaryF := later(func() (store.Summary, error) { return st.Summary(ctx, q) })
+	prevSummaryF := later(func() (store.Summary, error) {
+		if !comparing {
+			return store.Summary{}, nil
+		}
+		return st.Summary(ctx, kq)
+	})
+	seriesF := later(func() (store.Series, error) { return st.Timeseries(ctx, q, iv) })
+	prevSeriesF := later(func() (store.Series, error) {
+		if !comparing {
+			return store.Series{}, nil
+		}
+		return st.Timeseries(ctx, pq, iv)
+	})
+	for _, c := range []struct {
+		dim   string
+		limit int
+	}{{"page", 15}, {"entry_page", 15}, {"exit_page", 15}, {"channel", 15}, {"source", 15}, {"referrer", 15},
+		{"utm_source", 10}, {"utm_medium", 10}, {"utm_campaign", 10}, {"utm_term", 10}, {"utm_content", 10},
+		{"region", 15}, {"city", 15}, {"browser", 10}, {"browser_version", 10}, {"os", 10}, {"os_version", 10},
+		{"device", 10}, {"screen", 10}} {
+		d.rowsOf[c.dim] = later(func() ([]store.Row, error) { return st.Breakdown(ctx, q, c.dim, c.limit) })
+	}
+	// The map's countries are the card's too.
+	countriesF := later(func() ([]store.Row, error) { return st.Breakdown(ctx, q, "country", 300) })
+	d.rowsOf["country"] = func() ([]store.Row, error) {
+		rows, err := countriesF()
+		return rows[:min(len(rows), 15)], err
+	}
+	goalStatsF := later(func() ([]store.GoalStat, error) { return st.GoalStats(ctx, q) })
+	eventsF := later(func() ([]store.Row, error) { return st.CustomEvents(ctx, q, 20) })
+	type props struct {
+		keys []string
+		key  string
+		rows []store.Row
+	}
+	propsF := later(func() (props, error) {
+		var p props
+		var err error
+		if p.keys, err = st.PropKeys(ctx, q); err != nil {
+			return p, err
+		}
+		p.key = qs.Get("prop")
+		if len(p.keys) > 0 && !contains(p.keys, p.key) {
+			p.key = p.keys[0]
+		}
+		if p.key != "" {
+			p.rows, err = st.PropValues(ctx, q, p.key, 15)
+		}
+		return p, err
+	})
+	var funnel *store.Funnel
+	for i := range funnels {
+		f := &funnels[i]
+		if funnel == nil || strconv.FormatInt(f.ID, 10) == qs.Get("funnel") {
+			funnel = f
+		}
+	}
+	funnelF := later(func() ([]store.FunnelStep, error) {
+		if funnel == nil {
+			return nil, nil
+		}
+		return st.FunnelStats(ctx, q, *funnel)
+	})
+	// Imported daily totals can't be filtered, so filtered views leave them out.
+	importedLeftOutF := later(func() (bool, error) {
+		if len(q.Filters) == 0 {
+			return false, nil
+		}
+		return st.HasImportedTotals(ctx, site.ID, from, to)
+	})
+	currentF := later(func() (int64, error) { return st.CurrentVisitors(ctx, site.ID) })
+	vitalsF := later(func() (map[string]store.VitalStat, error) { return st.VitalsSummary(ctx, q) })
+	vitalPagesF := later(func() ([]store.PageVitals, error) { return st.VitalsByPage(ctx, q, 10) })
+
+	// KPIs, compared with the previous period up to the same point in time.
+	summary := get(d, summaryF)
+	prevSummary := get(d, prevSummaryF)
 	metric := qs.Get("metric")
 	if !contains(store.Metrics, metric) {
 		metric = "visitors"
@@ -314,11 +403,11 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 	}
 
 	// Chart: the selected metric, plus the comparison period.
-	series := d.series(q, iv)
+	series := get(d, seriesF)
 	chart := map[string]any{"t": series.Times, "cur": series.Values[metric], "interval": iv,
 		"label": metricLabel(metric), "kind": metricKind(metric)}
 	if comparing {
-		ps := d.series(pq, iv)
+		ps := get(d, prevSeriesF)
 		prev := make([]float64, len(series.Times))
 		for i := range prev {
 			if i < len(ps.Values[metric]) {
@@ -360,7 +449,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		d.card("OS", "os", "Visits", 10), d.card("OS version", "os_version", "Visits", 10),
 		d.card("Device", "device", "Visits", 10), d.card("Screen size", "screen", "Visits", 10),
 	}}
-	mapRows := d.rows(st.Breakdown(ctx, q, "country", 300))
+	mapRows := get(d, countriesF)
 	mapData := map[string]int64{}
 	for _, row := range mapRows {
 		mapData[row.Label] = row.Visitors
@@ -368,27 +457,18 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 	mapJSON, _ := json.Marshal(mapData)
 
 	// Goals, events, properties, funnels.
-	goalStats, err := st.GoalStats(ctx, q)
-	d.check(err)
+	goalStats := get(d, goalStatsF)
 	for i := range goalStats {
 		goalStats[i].Link = n.AddFilter("goal", goalStats[i].Goal.Name())
 	}
-	events := d.rows(st.CustomEvents(ctx, q, 20))
+	events := get(d, eventsF)
 	for i := range events {
 		events[i].Link = n.AddFilter("goal", events[i].Label)
 	}
-	propKeys, err := st.PropKeys(ctx, q)
-	d.check(err)
-	propKey := qs.Get("prop")
-	if len(propKeys) > 0 && !contains(propKeys, propKey) {
-		propKey = propKeys[0]
-	}
-	var propRows []store.Row
-	if propKey != "" {
-		propRows = d.rows(st.PropValues(ctx, q, propKey, 15))
-		for i := range propRows {
-			propRows[i].Link = n.AddFilter("prop:"+propKey, propRows[i].Label)
-		}
+	p := get(d, propsF)
+	propKeys, propKey, propRows := p.keys, p.key, p.rows
+	for i := range propRows {
+		propRows[i].Link = n.AddFilter("prop:"+propKey, propRows[i].Label)
 	}
 	type propTab struct {
 		Key, Link string
@@ -398,40 +478,19 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 	for _, k := range propKeys {
 		propTabs = append(propTabs, propTab{k, n.Set("prop", k), k == propKey})
 	}
-	var funnel *store.Funnel
 	type funnelTab struct {
 		Name, Link string
 		Active     bool
 	}
 	var funnelTabs []funnelTab
-	for i := range funnels {
-		f := &funnels[i]
-		if funnel == nil || strconv.FormatInt(f.ID, 10) == qs.Get("funnel") {
-			funnel = f
-		}
-	}
 	for _, f := range funnels {
 		funnelTabs = append(funnelTabs, funnelTab{f.Name, n.Set("funnel", strconv.FormatInt(f.ID, 10)), funnel.ID == f.ID})
 	}
-	var funnelSteps []store.FunnelStep
-	if funnel != nil {
-		funnelSteps, err = st.FunnelStats(ctx, q, *funnel)
-		d.check(err)
-	}
-
-	// Imported daily totals can't be filtered, so filtered views leave them out.
-	importedLeftOut := false
-	if len(q.Filters) > 0 {
-		importedLeftOut, err = st.HasImportedTotals(ctx, site.ID, from, to)
-		d.check(err)
-	}
-
-	current, err := st.CurrentVisitors(ctx, site.ID)
-	d.check(err)
-	vitals, err := st.VitalsSummary(ctx, q)
-	d.check(err)
-	vitalPages, err := st.VitalsByPage(ctx, q, 10)
-	d.check(err)
+	funnelSteps := get(d, funnelF)
+	importedLeftOut := get(d, importedLeftOutF)
+	current := get(d, currentF)
+	vitals := get(d, vitalsF)
+	vitalPages := get(d, vitalPagesF)
 	if d.err != nil {
 		serverError(w, d.err)
 		return
@@ -494,11 +553,41 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 // dashData collects the first error so the handler can run many queries
 // without checking each one.
 type dashData struct {
-	ctx context.Context
-	st  *store.Store
-	q   store.Query
-	n   nav
-	err error
+	ctx    context.Context
+	st     *store.Store
+	q      store.Query
+	n      nav
+	rowsOf map[string]func() ([]store.Row, error) // the cards' rows, started early
+	err    error
+}
+
+// later runs f in the background; the function it returns waits for the
+// result. A panic in f comes back as an error, as the handler's own would
+// have been caught by the server.
+func later[T any](f func() (T, error)) func() (T, error) {
+	var v T
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+			}
+		}()
+		v, err = f()
+	}()
+	return func() (T, error) {
+		<-done
+		return v, err
+	}
+}
+
+// get waits for a result started with later, noting its error.
+func get[T any](d *dashData, f func() (T, error)) T {
+	v, err := f()
+	d.check(err)
+	return v
 }
 
 func (d *dashData) check(err error) {
@@ -525,7 +614,11 @@ func (d *dashData) series(q store.Query, iv store.Interval) store.Series {
 }
 
 func (d *dashData) card(title, dim, head string, limit int) card {
-	c := card{Title: title, Dim: dim, Head: head, Rows: d.rows(d.st.Breakdown(d.ctx, d.q, dim, limit))}
+	rows := d.rowsOf[dim]
+	if rows == nil {
+		rows = func() ([]store.Row, error) { return d.st.Breakdown(d.ctx, d.q, dim, limit) }
+	}
+	c := card{Title: title, Dim: dim, Head: head, Rows: d.rows(rows())}
 	for i := range c.Rows {
 		c.Rows[i].Link = d.n.AddFilter(dim, c.Rows[i].Label)
 		c.HasCR = c.HasCR || c.Rows[i].CR != nil

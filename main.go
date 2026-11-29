@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,12 +53,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("BONESTATS_EVENT_RATE must be a whole number of beacons per minute, got %q", os.Getenv("BONESTATS_EVENT_RATE"))
 	}
+	cacheDefault, err := strconv.Atoi(env("BONESTATS_CACHE_MB", "256"))
+	if err != nil || cacheDefault < 1 {
+		log.Fatalf("BONESTATS_CACHE_MB must be a whole number of megabytes, got %q", os.Getenv("BONESTATS_CACHE_MB"))
+	}
 	trustProxyDefault := boolEnv("BONESTATS_TRUST_PROXY")
 	var (
 		addr          = flag.String("addr", env("BONESTATS_ADDR", ":8080"), "listen address")
 		dbPath        = flag.String("db", env("BONESTATS_DB", "bonestats.db"), "SQLite database file")
 		geoPath       = flag.String("geoip", env("BONESTATS_GEOIP", ""), "optional DB-IP/MaxMind country .mmdb file")
 		retention     = flag.Int("retention", retentionDefault, "delete data older than this many days (0 = keep forever)")
+		cacheMB       = flag.Int("cache", cacheDefault, "megabytes of archived days the dashboard keeps in memory, and as much again for results")
 		tz            = flag.String("tz", env("BONESTATS_TZ", "Local"), "timezone for days in the dashboard, e.g. Europe/Berlin")
 		proxyHeader   = flag.String("proxy-header", env("BONESTATS_PROXY_HEADER", ""), "header your reverse proxy sets to the client IP, e.g. X-Forwarded-For or X-Real-IP")
 		trustProxy    = flag.Bool("trust-proxy", trustProxyDefault, "deprecated: same as -proxy-header X-Forwarded-For")
@@ -89,6 +95,15 @@ func main() {
 		log.Fatalf("timezone: %v", err)
 	}
 
+	// The columns of archived days, and as much again for the results
+	// computed from them.
+	store.SegmentCacheSize = int64(*cacheMB) << 20
+	store.MemoSize = int64(*cacheMB) << 20
+	// Collect garbage harder before the process outgrows what it keeps:
+	// the cache, today's visits and a dashboard's work. GOMEMLIMIT wins.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(store.SegmentCacheSize + store.MemoSize + 512<<20)
+	}
 	st, err := store.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("database: %v", err)
@@ -160,6 +175,8 @@ func main() {
 		go pruneLoop(ctx, st, time.Duration(*retention)*24*time.Hour)
 	}
 	go saltLoop(ctx, collector)
+	st.SetTimezone(loc)
+	go archiveLoop(ctx, st, loc)
 	if mailer != nil {
 		go report.Run(ctx, st, mailer, loc)
 	}
@@ -179,6 +196,12 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	httpServer.Shutdown(shutdownCtx)
+	// Beacons that arrived are stored before the database closes.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancelDrain()
+	if err := collector.Close(drainCtx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
 }
 
 func boolEnv(key string) bool {
@@ -221,6 +244,45 @@ func saltLoop(ctx context.Context, c *collect.Collector) {
 	for {
 		if err := c.RotateSalt(ctx, time.Now()); err != nil {
 			log.Printf("salt: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// archiveLoop moves the days that can no longer change into segments at
+// startup and then every half hour, and warms the dashboards for them.
+// After the first run on an upgraded database most of the file is free, so
+// it is compacted once.
+func archiveLoop(ctx context.Context, st *store.Store, loc *time.Location) {
+	t := time.NewTicker(30 * time.Minute)
+	defer t.Stop()
+	for first := true; ; first = false {
+		start := time.Now()
+		n, err := st.Archive(ctx, start, loc)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("archive: %v", err)
+		}
+		// The dashboards' results for archived days, ready before anyone
+		// asks: at startup, and for each day archived.
+		if first || n > 0 {
+			t := time.Now()
+			if err := web.Warm(ctx, st, loc); err != nil && ctx.Err() == nil {
+				log.Printf("warm: %v", err)
+			} else if first {
+				log.Printf("warm: dashboards ready in %v", time.Since(t).Round(time.Second))
+			}
+		}
+		if n > 0 {
+			log.Printf("archive: moved %d visits into segments in %v", n, time.Since(start).Round(time.Second))
+			if done, err := st.Compact(ctx); err != nil {
+				log.Printf("archive: compacting: %v", err)
+			} else if done {
+				log.Printf("archive: compacted the database")
+			}
 		}
 		select {
 		case <-ctx.Done():

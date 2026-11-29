@@ -8,6 +8,8 @@ services:
   bonestats:
     image: ghcr.io/yi00it/bonestats:${BONESTATS_VERSION:-latest}
     restart: unless-stopped
+    # Time to store the beacons still queued before the container stops.
+    stop_grace_period: 1m
     environment:
       BONESTATS_PASSWORD: ${BONESTATS_PASSWORD:?set BONESTATS_PASSWORD in .env (at least 12 characters)}
       BONESTATS_TZ: ${BONESTATS_TZ:-UTC}

@@ -376,7 +376,7 @@ func visit(ctx context.Context, st *store.Store, r *rand.Rand, siteID int64, t, 
 		engaged := int64(float64(stay.Milliseconds()) * (0.6 + 0.4*r.Float64()))
 		leave := store.Leave{SiteID: siteID, Visitor: visitor, Time: t, Path: path, Scroll: &scroll, Engaged: &engaged}
 		if r.Float64() < 0.75 { // not every browser reports vitals
-			v := vitals(r, siteID, t, path, device)
+			v := vitals(r, path, device)
 			leave.Vitals = &v
 		}
 		if _, err := st.RecordLeave(ctx, leave); err != nil {
@@ -406,7 +406,7 @@ func scrollMedian(path string) float64 {
 	}
 }
 
-func vitals(r *rand.Rand, siteID int64, t time.Time, path, device string) store.Vitals {
+func vitals(r *rand.Rand, path, device string) store.Vitals {
 	slow := 1.0
 	if device == "Mobile" {
 		slow = 1.5
@@ -419,7 +419,6 @@ func vitals(r *rand.Rand, siteID int64, t time.Time, path, device string) store.
 	fcp := ttfb + lognormal(r, 700*slow, 0.4)
 	lcp := fcp + lognormal(r, 600*slow, 0.6)
 	v := store.Vitals{
-		SiteID: siteID, Time: t, Path: path, Device: device,
 		TTFB: ptr(math.Round(ttfb)), FCP: ptr(math.Round(fcp)), LCP: ptr(math.Round(lcp)),
 	}
 	cls := 0.0
