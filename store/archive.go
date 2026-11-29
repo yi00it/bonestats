@@ -96,7 +96,7 @@ func (s *Store) archiveDay(ctx context.Context, siteID int64, from, to time.Time
 	// The day can't change any more, so it is read, encoded and checked
 	// without holding the writer: beacons keep being stored meanwhile.
 	args := []any{siteID, from.Unix(), to.Unix()}
-	rtx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	rtx, err := s.sdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}) // held a while: see Store
 	if err != nil {
 		return 0, err
 	}

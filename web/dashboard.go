@@ -228,8 +228,14 @@ type shared struct {
 
 // renderDashboard serves the dashboard, or with sh, a shared link's
 // read-only view of one site.
+// dashboardTimeout is as long as the server waits to write a response
+// (main's WriteTimeout): a dashboard not done by then can't be sent, and
+// would hold its snapshot and the cores for nothing.
+const dashboardTimeout = 30 * time.Second
+
 func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *store.Store, sh *shared) {
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), dashboardTimeout)
+	defer cancel()
 	qs := r.URL.Query()
 	base := "/"
 	if sh != nil {

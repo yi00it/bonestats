@@ -317,3 +317,53 @@ func TestRewrittenSegmentNotCached(t *testing.T) {
 		t.Errorf("after deleting the import: %+v, %v", sum, err)
 	}
 }
+
+// Dashboards that each hold a pass still get answers from reads outside
+// it, however many there are: a pass's snapshot holding a connection the
+// others wait for hung every dashboard and the login.
+func TestPassesDontStarveReads(t *testing.T) {
+	s, site := open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const n = readers + 2
+	held := make(chan struct{}, n)
+	release := make(chan struct{})
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			pctx, done, err := s.WithPass(ctx, site.ID)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer done()
+			held <- struct{}{}
+			select { // until as many as there are readers hold a pass
+			case <-release:
+			case <-ctx.Done():
+			}
+			if _, err := s.HasImportedTotals(pctx, site.ID, time.Now().AddDate(0, 0, -30), time.Now()); err != nil {
+				errs <- err
+				return
+			}
+			_, err = s.Sites(pctx)
+			errs <- err
+		}()
+	}
+	for range readers {
+		select {
+		case <-held:
+		case <-ctx.Done():
+			t.Fatal("passes didn't start")
+		}
+	}
+	if _, err := s.Sites(ctx); err != nil { // as a login or another page would
+		t.Fatalf("a read outside the passes: %v", err)
+	}
+	close(release)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

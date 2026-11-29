@@ -375,7 +375,7 @@ var hotNow = time.Now
 // beginSnapshot starts a query's read transaction and syncs the site's
 // copy to it.
 func (s *Store) beginSnapshot(ctx context.Context, siteID int64) (*hotQuery, error) {
-	conn, err := s.rdb.Conn(ctx)
+	conn, err := s.sdb.Conn(ctx) // not rdb: see Store
 	if err != nil {
 		return nil, err
 	}

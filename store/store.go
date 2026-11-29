@@ -34,13 +34,18 @@ const MinEngaged = time.Second
 
 const schemaVersion = 9
 
-// Store uses three pools: db, the single writer; rdb, read-only connections
-// for dashboard queries; and cdb, read-only connections for the collector.
-// With WAL, readers never block the writer or each other, and the collector
+// Store uses four pools: db, the single writer; sdb, read-only connections
+// for the snapshots queries hold while they run; rdb, read-only connections
+// for single reads; and cdb, read-only connections for the collector. With
+// WAL, readers never block the writer or each other, and the collector
 // never waits for a connection that slow dashboard queries hold, so they
-// can't hold up incoming beacons.
+// can't hold up incoming beacons. A query that holds a snapshot may read
+// rdb, so rdb never waits for one: snapshots in the same pool would take
+// every connection while each waits for one more, hanging the dashboards
+// and the login.
 type Store struct {
 	db           *sql.DB
+	sdb          *sql.DB
 	rdb          *sql.DB
 	cdb          *sql.DB
 	cache        *segCache    // segments recently read by queries
@@ -50,8 +55,9 @@ type Store struct {
 	segmentReads atomic.Int64 // segments read from the database, for tests
 }
 
-// readers is the size of the dashboard's read-only pool, collectReaders
-// the collector's. The collector's reads are single indexed lookups.
+// readers is the size of each of the dashboard's read-only pools (as many
+// queries or dashboard loads run at once), collectReaders the collector's.
+// The collector's reads are single indexed lookups.
 const (
 	readers        = 4
 	collectReaders = 2
@@ -317,7 +323,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if s.sdb, err = readOnly(readers); err != nil {
+		s.rdb.Close()
+		db.Close()
+		return nil, err
+	}
 	if s.cdb, err = readOnly(collectReaders); err != nil {
+		s.sdb.Close()
 		s.rdb.Close()
 		db.Close()
 		return nil, err
@@ -344,7 +356,7 @@ func restrictFiles(path string) error {
 }
 
 func (s *Store) Close() error {
-	return errors.Join(s.cdb.Close(), s.rdb.Close(), s.db.Close())
+	return errors.Join(s.cdb.Close(), s.sdb.Close(), s.rdb.Close(), s.db.Close())
 }
 
 func (s *Store) migrate(ctx context.Context) error {
