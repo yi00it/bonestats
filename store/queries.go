@@ -3,6 +3,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -258,7 +259,7 @@ func (s *Store) Timeseries(ctx context.Context, q Query, iv Interval) (Series, e
 	for i, t := range starts {
 		unix[i] = t.Unix()
 	}
-	if err := s.coldTimeseries(ctx, q, unix, got); err != nil {
+	if err := s.coldTimeseries(ctx, q, string(iv)+" "+q.Location.String(), unix, got); err != nil {
 		return Series{}, err
 	}
 
@@ -375,30 +376,48 @@ func (s *Store) scanRows(ctx context.Context, out map[string]*rowAgg, query stri
 }
 
 // sortedRows orders rows by the first count, then the second (byCount:
-// count before visitors), then label, and keeps the first limit.
+// count before visitors), then label, and keeps the first limit (all for
+// a negative limit). Long ranges have many labels and a card shows a few,
+// so only those are kept in order.
 func sortedRows(rows map[string]*rowAgg, byCount bool, limit int) []string {
-	labels := make([]string, 0, len(rows))
-	for l := range rows {
-		labels = append(labels, l)
+	type key struct {
+		label  string
+		x1, x2 int64
 	}
-	sort.Slice(labels, func(i, j int) bool {
-		a, b := rows[labels[i]], rows[labels[j]]
-		x1, x2, y1, y2 := a.visitors, a.count, b.visitors, b.count
+	before := func(a, b *key) bool {
+		if a.x1 != b.x1 {
+			return a.x1 > b.x1
+		}
+		if a.x2 != b.x2 {
+			return a.x2 > b.x2
+		}
+		return a.label < b.label
+	}
+	if limit < 0 || limit > len(rows) {
+		limit = len(rows)
+	}
+	top := make([]key, 0, limit+1)
+	for l, r := range rows {
+		k := key{l, r.visitors, r.count}
 		if byCount {
-			x1, x2, y1, y2 = x2, x1, y2, y1
+			k.x1, k.x2 = r.count, r.visitors
 		}
-		if x1 != y1 {
-			return x1 > y1
+		if len(top) == limit && (limit == 0 || !before(&k, &top[limit-1])) {
+			continue
 		}
-		if x2 != y2 {
-			return x2 > y2
+		i := sort.Search(len(top), func(i int) bool { return before(&k, &top[i]) })
+		top = append(top, key{})
+		copy(top[i+1:], top[i:])
+		top[i] = k
+		if len(top) > limit {
+			top = top[:limit]
 		}
-		return labels[i] < labels[j]
-	})
-	if limit >= 0 && len(labels) > limit {
-		labels = labels[:limit]
 	}
-	return labels
+	out := make([]string, len(top))
+	for i := range top {
+		out[i] = top[i].label
+	}
+	return out
 }
 
 func (s *Store) breakdown(ctx context.Context, q Query, dim string, limit int) ([]Row, error) {
@@ -524,7 +543,8 @@ func (s *Store) GoalStats(ctx context.Context, q Query) ([]GoalStat, error) {
 			st.Count += n
 		}
 		cold := map[string]*rowAgg{}
-		if err := s.coldEvents(ctx, q, func(sd *segData) (func(int, func(string)), error) {
+		gk, _ := json.Marshal(g)
+		if err := s.coldEvents(ctx, q, "goal "+string(gk), func(sd *segData) (func(int, func(string)), error) {
 			ok, err := eventMask(sd, g)
 			if err != nil {
 				return nil, err
@@ -606,7 +626,7 @@ func (s *Store) CustomEvents(ctx context.Context, q Query, limit int) ([]Row, er
 			return nil, err
 		}
 	}
-	if err := s.coldEvents(ctx, q, func(sd *segData) (func(int, func(string)), error) {
+	if err := s.coldEvents(ctx, q, "custom", func(sd *segData) (func(int, func(string)), error) {
 		name, err := sd.int32s("e.name")
 		if err != nil {
 			return nil, err
@@ -687,7 +707,7 @@ func (s *Store) PropKeys(ctx context.Context, q Query) ([]string, error) {
 	if err := s.scanRows(ctx, agg, `SELECT j.key, '', 0, COUNT(*), 0, 0, 0, 0 `+from+` GROUP BY j.key`, args...); err != nil {
 		return nil, err
 	}
-	if err := s.coldEvents(ctx, q, coldProps(q, func(props map[string]any, emit func(string)) {
+	if err := s.coldEvents(ctx, q, "prop keys", coldProps(q, func(props map[string]any, emit func(string)) {
 		for k := range props {
 			emit(k)
 		}
@@ -721,7 +741,8 @@ func (s *Store) PropValues(ctx context.Context, q Query, key string, limit int) 
 	for _, a := range agg { // the revenue came in timeSum
 		a.revenue, a.timeSum = a.timeSum, 0
 	}
-	if err := s.coldEvents(ctx, q, coldProps(q, func(props map[string]any, emit func(string)) {
+	pk, _ := json.Marshal(key)
+	if err := s.coldEvents(ctx, q, "prop values "+string(pk), coldProps(q, func(props map[string]any, emit func(string)) {
 		if v, ok := propText(props, key); ok {
 			emit(v)
 		}
@@ -813,7 +834,7 @@ func (s *Store) FunnelStats(ctx context.Context, q Query, f Funnel) ([]FunnelSte
 	for i := range counts {
 		counts[i] = int64(len(reached[i]))
 	}
-	if err := s.coldFunnel(ctx, q, match, counts); err != nil {
+	if err := s.coldFunnel(ctx, q, fmt.Sprint(f.Steps), match, counts); err != nil {
 		return nil, err
 	}
 	for i := range steps {
@@ -852,18 +873,18 @@ type PageVitals struct {
 }
 
 // vitalsScope is the FROM/WHERE over the page loads with vitals, as rows
-// v(path, lcp, cls, inp, fcp, ttfb), CLS as stored divided back. The page
+// v(path, lcp, cls, inp, fcp, ttfb) as stored: CLS times 1000. The page
 // filter applies to the load's own path, every other filter to its visit.
 // Vitals that older versions stored without a pageview have only a path and
 // a device, so they are left out by any other filter.
 func (q Query) vitalsScope() (string, []any) {
 	// Vitals are only stored on pageviews of visits that count, so the
 	// visit is only joined for its filters.
-	loads := `SELECT e.path, e.lcp, e.cls / 1000.0 AS cls, e.inp, e.fcp, e.ttfb FROM events e %s
+	loads := `SELECT e.path, e.lcp, e.cls, e.inp, e.fcp, e.ttfb FROM events e %s
 		WHERE e.site_id = ? AND e.ts >= ? AND e.ts < ? AND e.name = 'pageview'
 		AND (e.lcp IS NOT NULL OR e.cls IS NOT NULL OR e.inp IS NOT NULL OR e.fcp IS NOT NULL OR e.ttfb IS NOT NULL)`
 	args := []any{q.SiteID, q.From.Unix(), q.eventsBefore()}
-	unlinked := `SELECT u.path, u.lcp, u.cls / 1000.0, u.inp, u.fcp, u.ttfb FROM vitals_unlinked u
+	unlinked := `SELECT u.path, u.lcp, u.cls, u.inp, u.fcp, u.ttfb FROM vitals_unlinked u
 		WHERE u.site_id = ? AND u.ts >= ? AND u.ts < ?`
 	uargs := []any{q.SiteID, q.From.Unix(), q.To.Unix()}
 	var rest []Filter
@@ -901,58 +922,116 @@ func (q Query) vitalsScope() (string, []any) {
 	return `FROM (` + loads + `) v WHERE TRUE`, args
 }
 
-// VitalsSummary returns the 75th percentile of each metric (the value Google
-// uses to assess Core Web Vitals).
-// vitalsRow is a page load with vitals; a NaN is a metric not reported.
-type vitalsRow struct {
-	path string
-	v    [5]float64 // in the order of VitalMetrics
+// vitalSeg are the page loads with vitals of a part (the rows, a
+// segment), column by column: path indexes paths, vals[m][i] is the value
+// of VitalMetrics[m] as stored (CLS times 1000), null32 if not reported.
+// Integers take a fraction of the memory, and the order of the values is
+// that of what they stand for, so p75 picks the same load.
+type vitalSeg struct {
+	index map[string]int32 // while it is built
+	paths []string
+	path  []int32
+	vals  [5][]int32
 }
 
-func (r *vitalsRow) set(metric string, v float64) {
-	for i, m := range VitalMetrics {
-		if m == metric {
-			r.v[i] = v
+func (v *vitalSeg) pathID(p string) int32 {
+	if v.index == nil {
+		v.index = map[string]int32{}
+	}
+	id, ok := v.index[p]
+	if !ok {
+		id = int32(len(v.paths))
+		v.index[p] = id
+		v.paths = append(v.paths, p)
+	}
+	return id
+}
+
+func (v *vitalSeg) size() int64 {
+	n := int64(len(v.path)) * 24
+	for _, p := range v.paths {
+		n += int64(len(p)) + 16
+	}
+	return n + 128
+}
+
+// vitalLoads are the page loads of a query, part by part as they came:
+// segments' come from the memo, which they stay in.
+type vitalLoads struct {
+	index map[string]int32
+	paths []string
+	parts []vitalPart
+	n     int
+}
+
+type vitalPart struct {
+	seg *vitalSeg
+	ids []int32 // the part's path → the query's
+}
+
+func (l *vitalLoads) add(v *vitalSeg) {
+	if l.index == nil {
+		l.index = map[string]int32{}
+	}
+	ids := make([]int32, len(v.paths))
+	for i, p := range v.paths {
+		id, ok := l.index[p]
+		if !ok {
+			id = int32(len(l.paths))
+			l.index[p] = id
+			l.paths = append(l.paths, p)
 		}
+		ids[i] = id
 	}
+	l.parts = append(l.parts, vitalPart{v, ids})
+	l.n += len(v.path)
 }
 
-func newVitalsRow(path string) vitalsRow {
-	r := vitalsRow{path: path}
-	for i := range r.v {
-		r.v[i] = math.NaN()
+// vitalValue is a stored vital as reported.
+func vitalValue(metric string, v int32) float64 {
+	if metric == "cls" {
+		return float64(v) / 1000
 	}
-	return r
+	return float64(v)
 }
 
-// vitalsRows returns the page loads of the query with their vitals.
-func (s *Store) vitalsRows(ctx context.Context, q Query) ([]vitalsRow, error) {
+// vitalStat is p75 of vals, which it reorders, for metric m.
+func vitalStat(m int, vals []int32) (float64, bool) {
+	p, ok := p75(vals)
+	return vitalValue(VitalMetrics[m], p), ok
+}
+
+// vitalLoadsOf returns the page loads of the query with their vitals.
+func (s *Store) vitalLoadsOf(ctx context.Context, q Query) (*vitalLoads, error) {
 	from, args := q.vitalsScope()
 	rs, err := s.reader(ctx).QueryContext(ctx, `SELECT v.path, v.`+strings.Join(VitalMetrics, ", v.")+` `+from, args...)
 	if err != nil {
 		return nil, err
 	}
-	var out []vitalsRow
+	rows := &vitalSeg{}
 	for rs.Next() {
 		var path string
-		var m [5]sql.NullFloat64
+		var m [5]sql.NullInt64
 		if err := rs.Scan(&path, &m[0], &m[1], &m[2], &m[3], &m[4]); err != nil {
 			rs.Close()
 			return nil, err
 		}
-		r := newVitalsRow(path)
+		rows.path = append(rows.path, rows.pathID(path))
 		for i, v := range m {
+			n := int32(null32)
 			if v.Valid {
-				r.v[i] = v.Float64
+				n = clamp32(v.Int64)
 			}
+			rows.vals[i] = append(rows.vals[i], n)
 		}
-		out = append(out, r)
 	}
 	rs.Close()
 	if err := rs.Err(); err != nil {
 		return nil, err
 	}
-	return out, s.coldVitals(ctx, q, &out)
+	out := &vitalLoads{}
+	out.add(rows)
+	return out, s.coldVitals(ctx, q, out)
 }
 
 // p75 is the 75th percentile as Google computes it, and as SQL's cume_dist
@@ -962,15 +1041,16 @@ func (s *Store) vitalsRows(ctx context.Context, q Query) ([]vitalsRow, error) {
 // That is the k-th smallest value for k = ceil(0.75 n) - 1: at least k+1
 // values are at or below it, and any smaller value has at most k below it.
 // It is found without sorting; vals is reordered.
-func p75(vals []float64) (float64, bool) {
+func p75[T cmp.Ordered](vals []T) (T, bool) {
 	if len(vals) == 0 {
-		return 0, false
+		var zero T
+		return zero, false
 	}
 	return nth(vals, int(math.Ceil(0.75*float64(len(vals))))-1), true
 }
 
 // nth returns the k-th smallest of vals (from 0), reordering them.
-func nth(vals []float64, k int) float64 {
+func nth[T cmp.Ordered](vals []T, k int) T {
 	lo, hi := 0, len(vals)-1
 	for lo < hi {
 		// Median of three as the pivot, then a three-way partition, so
@@ -1012,25 +1092,28 @@ func (s *Store) VitalsSummary(ctx context.Context, q Query) (map[string]VitalSta
 		return nil, err
 	}
 	defer done()
-	rows, err := s.vitalsRows(ctx, q)
+	loads, err := s.vitalLoadsOf(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]VitalStat{}
-	for i, m := range VitalMetrics {
-		var vals []float64
-		for _, r := range rows {
-			if !math.IsNaN(r.v[i]) {
-				vals = append(vals, r.v[i])
+	vals := make([]int32, 0, loads.n)
+	for m, name := range VitalMetrics {
+		vals = vals[:0]
+		for _, p := range loads.parts {
+			for _, v := range p.seg.vals[m] {
+				if v != null32 {
+					vals = append(vals, v)
+				}
 			}
 		}
-		p, _ := p75(vals)
-		out[m] = VitalStat{P75: p, Samples: int64(len(vals))}
+		n := int64(len(vals))
+		v, _ := vitalStat(m, vals)
+		out[name] = VitalStat{P75: v, Samples: n}
 	}
 	return out, nil
 }
 
-// VitalsByPage returns p75 of every metric for the pages with the most samples.
 // VitalsByPage returns p75 of every metric for the pages with the most samples.
 func (s *Store) VitalsByPage(ctx context.Context, q Query, limit int) ([]PageVitals, error) {
 	ctx, q, done, err := s.snapshot(ctx, q)
@@ -1038,40 +1121,56 @@ func (s *Store) VitalsByPage(ctx context.Context, q Query, limit int) ([]PageVit
 		return nil, err
 	}
 	defer done()
-	rows, err := s.vitalsRows(ctx, q)
+	loads, err := s.vitalLoadsOf(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	byPath := map[string][]vitalsRow{}
-	for _, r := range rows {
-		byPath[r.path] = append(byPath[r.path], r)
+	samples := make([]int64, len(loads.paths))
+	for _, p := range loads.parts {
+		for _, id := range p.seg.path {
+			samples[p.ids[id]]++
+		}
 	}
-	paths := make([]string, 0, len(byPath))
-	for p := range byPath {
-		paths = append(paths, p)
+	paths := make([]int32, len(loads.paths))
+	for i := range paths {
+		paths[i] = int32(i)
 	}
 	sort.Slice(paths, func(i, j int) bool {
-		a, b := len(byPath[paths[i]]), len(byPath[paths[j]])
+		a, b := samples[paths[i]], samples[paths[j]]
 		if a != b {
 			return a > b
 		}
-		return paths[i] < paths[j]
+		return loads.paths[paths[i]] < loads.paths[paths[j]]
 	})
 	if len(paths) > limit {
 		paths = paths[:limit]
 	}
-	var pages []PageVitals
-	for _, p := range paths {
-		pv := PageVitals{Path: p, Samples: int64(len(byPath[p])), P75: map[string]*float64{}}
-		for i, m := range VitalMetrics {
-			var vals []float64
-			for _, r := range byPath[p] {
-				if !math.IsNaN(r.v[i]) {
-					vals = append(vals, r.v[i])
+	// One pass gathers the values of the pages shown.
+	slot := make([]int32, len(loads.paths))
+	for i := range slot {
+		slot[i] = -1
+	}
+	vals := make([][5][]int32, len(paths))
+	for i, p := range paths {
+		slot[p] = int32(i)
+	}
+	for _, p := range loads.parts {
+		for i, id := range p.seg.path {
+			if k := slot[p.ids[id]]; k >= 0 {
+				for m := range VitalMetrics {
+					if v := p.seg.vals[m][i]; v != null32 {
+						vals[k][m] = append(vals[k][m], v)
+					}
 				}
 			}
-			if v, ok := p75(vals); ok {
-				pv.P75[m] = &v
+		}
+	}
+	var pages []PageVitals
+	for k, p := range paths {
+		pv := PageVitals{Path: loads.paths[p], Samples: samples[p], P75: map[string]*float64{}}
+		for m, name := range VitalMetrics {
+			if v, ok := vitalStat(m, vals[k][m]); ok {
+				pv.P75[name] = &v
 			}
 		}
 		pages = append(pages, pv)

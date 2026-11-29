@@ -99,7 +99,7 @@ func main() {
 	// Collect garbage harder before the process outgrows what it keeps:
 	// the cache, today's visits and a dashboard's work. GOMEMLIMIT wins.
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(store.SegmentCacheSize + 512<<20)
+		debug.SetMemoryLimit(store.SegmentCacheSize + store.MemoSize + 512<<20)
 	}
 	st, err := store.Open(*dbPath)
 	if err != nil {
@@ -251,16 +251,27 @@ func saltLoop(ctx context.Context, c *collect.Collector) {
 }
 
 // archiveLoop moves the days that can no longer change into segments at
-// startup and then every half hour. After the first run on an upgraded
-// database most of the file is free, so it is compacted once.
+// startup and then every half hour, and warms the dashboards for them.
+// After the first run on an upgraded database most of the file is free, so
+// it is compacted once.
 func archiveLoop(ctx context.Context, st *store.Store, loc *time.Location) {
 	t := time.NewTicker(30 * time.Minute)
 	defer t.Stop()
-	for {
+	for first := true; ; first = false {
 		start := time.Now()
 		n, err := st.Archive(ctx, start, loc)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("archive: %v", err)
+		}
+		// The dashboards' results for archived days, ready before anyone
+		// asks: at startup, and for each day archived.
+		if first || n > 0 {
+			t := time.Now()
+			if err := web.Warm(ctx, st, loc); err != nil && ctx.Err() == nil {
+				log.Printf("warm: %v", err)
+			} else if first {
+				log.Printf("warm: dashboards ready in %v", time.Since(t).Round(time.Second))
+			}
 		}
 		if n > 0 {
 			log.Printf("archive: moved %d visits into segments in %v", n, time.Since(start).Round(time.Second))

@@ -62,6 +62,15 @@ func TestHotMatchesRows(t *testing.T) {
 			Engaged: &ms, Scroll: &scroll, Vitals: &Vitals{LCP: &lcp}}); err != nil {
 			t.Fatal(err)
 		}
+		if i%5 == 0 { // a beacon that is stored after a later one
+			if _, err := s.Summary(ctx, p.query(p.ranges[0], nil)); err != nil { // the later one is in memory
+				t.Fatal(err)
+			}
+			if err := s.RecordEvent(ctx, Event{SiteID: site.ID, Time: at.Add(-30 * time.Second), Visitor: visitor, Name: "pageview",
+				Path: "/blog/a", Visit: visit}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if i%3 == 0 {
 			rev := float64(i)
 			if err := s.RecordEvent(ctx, Event{SiteID: site.ID, Time: at.Add(2 * time.Minute), Visitor: visitor, Name: "Purchase",
@@ -70,10 +79,30 @@ func TestHotMatchesRows(t *testing.T) {
 			}
 		}
 	}
+	// A visitor whose only visit's events are stored out of order, with a
+	// query in between: the funnel goes by time, not arrival.
+	late := day4.Add(21 * time.Hour)
+	if err := s.RecordEvent(ctx, Event{SiteID: site.ID, Time: late, Visitor: 7777, Name: "pageview", Path: "/signup"}); err != nil {
+		t.Fatal(err)
+	}
+	ms := int64(20000)
+	if _, err := s.RecordLeave(ctx, Leave{SiteID: site.ID, Visitor: 7777, Time: late, Path: "/signup", Engaged: &ms}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Summary(ctx, p.query(p.ranges[0], nil)); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Event{{Time: late.Add(-time.Minute), Name: "pageview", Path: "/blog/b"}, {Time: late.Add(time.Minute), Name: "Purchase", Path: "/signup"}} {
+		e.SiteID, e.Visitor = site.ID, 7777
+		if err := s.RecordEvent(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s.noHot = true
 	want = p.reports(t)
 	s.noHot = false
 	p.compare(t, "after beacons", want)
+	p.compare(t, "after beacons, memoized", want)
 
 	// The 3rd day is archived out of memory.
 	before := len(hot.vIDs)

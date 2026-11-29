@@ -254,3 +254,41 @@ func TestSegmentEncoding(t *testing.T) {
 		t.Error("a column of the wrong length was read")
 	}
 }
+
+// A rewritten segment is read anew: deleting an import out of the newest
+// segment, which a reused id would have hidden behind the cache.
+func TestRewrittenSegmentNotCached(t *testing.T) {
+	ctx := context.Background()
+	s, site := open(t)
+	day := time.Date(2025, 3, 1, 10, 0, 0, 0, time.UTC)
+	view(t, s, Event{SiteID: site.ID, Time: day.Add(2 * time.Hour), Visitor: 99, Name: "pageview", Path: "/"})
+	w, err := s.BeginImport(ctx, site.ID, "umami")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for v := range 5 {
+		if err := w.AddVisit(ImportedVisit{Visitor: int64(v), Events: []ImportedEvent{{Time: day, Name: "pageview", Path: "/"}}}, time.UTC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	im, err := w.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Archive(ctx, day.AddDate(0, 0, 2), time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM segments`); n != 1 {
+		t.Fatalf("%d segments, want 1", n)
+	}
+	q := Query{SiteID: site.ID, From: day.Add(-time.Hour), To: day.Add(5 * time.Hour), Location: time.UTC, noImported: true}
+	if sum, err := s.Summary(ctx, q); err != nil || sum.Visits != 6 {
+		t.Fatalf("before deleting: %+v, %v", sum, err)
+	}
+	if err := s.DeleteImport(ctx, site.ID, im.ID); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err := s.Summary(ctx, q); err != nil || sum.Visits != 1 {
+		t.Errorf("after deleting the import: %+v, %v", sum, err)
+	}
+}

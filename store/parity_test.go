@@ -194,6 +194,10 @@ func TestSegmentsMatchRows(t *testing.T) {
 		t.Fatal("no rows left")
 	}
 	p.compare(t, "segments", want)
+	if s.memo.lru.Len() == 0 {
+		t.Error("nothing memoized")
+	}
+	p.compare(t, "memoized", want)
 }
 
 // p75 is the value SQL's cume_dist gives, with ties and any count.
@@ -277,6 +281,37 @@ func TestConcurrentSegmentQueries(t *testing.T) {
 	for range 8 {
 		if err := <-errs; err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// The rows kept are the first of a full sort, ties broken by label.
+func TestSortedRowsTop(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	rows := map[string]*rowAgg{}
+	for i := range 500 {
+		rows[fmt.Sprint("l", i)] = &rowAgg{visitors: int64(r.IntN(20)), count: int64(r.IntN(20))}
+	}
+	for _, byCount := range []bool{false, true} {
+		all := sortedRows(rows, byCount, -1)
+		if len(all) != len(rows) {
+			t.Fatalf("%d of %d rows", len(all), len(rows))
+		}
+		for i := 1; i < len(all); i++ {
+			a, b := rows[all[i-1]], rows[all[i]]
+			x, y := [3]any{a.visitors, a.count, all[i-1]}, [3]any{b.visitors, b.count, all[i]}
+			if byCount {
+				x[0], x[1], y[0], y[1] = a.count, a.visitors, b.count, b.visitors
+			}
+			if x[0].(int64) < y[0].(int64) || x[0] == y[0] && (x[1].(int64) < y[1].(int64) || x[1] == y[1] && all[i-1] > all[i]) {
+				t.Fatalf("byCount %v: %v before %v", byCount, x, y)
+			}
+		}
+		for _, limit := range []int{0, 1, 7, 499, 500, 600} {
+			top := sortedRows(rows, byCount, limit)
+			if want := all[:min(limit, len(all))]; fmt.Sprint(top) != fmt.Sprint(want) {
+				t.Errorf("byCount %v, limit %d: %v, want %v", byCount, limit, top, want)
+			}
 		}
 	}
 }

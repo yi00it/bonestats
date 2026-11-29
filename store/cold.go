@@ -79,32 +79,48 @@ func (c *segCache) trim() {
 	}
 }
 
-// coldParts returns the segments of the query's site that overlap its range.
-func (s *Store) coldParts(ctx context.Context, q Query) ([]*segData, error) {
-	if !q.From.Before(q.To) {
-		return nil, nil
+// coldPart is a segment a query reads, or the visits in memory (id 0).
+type coldPart struct {
+	id, first, last int64
+	sg              segment
+	sd              *segData // the visits in memory; a segment's loads when needed
+}
+
+// data returns the part's columns, from the cache or the database.
+func (p coldPart) data(ctx context.Context, s *Store) (*segData, error) {
+	if p.sd != nil {
+		return p.sd, nil
 	}
-	r := s.reader(ctx)
-	sgs, err := s.segments(ctx, r, q.SiteID, q.From.Unix(), q.To.Unix())
+	if sd := s.cache.get(p.id); sd != nil {
+		return sd, nil
+	}
+	sd, err := segmentData(ctx, s.reader(ctx), p.sg)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*segData, 0, len(sgs))
+	if len(sd.blobs) == 0 && p.sg.visits > 0 {
+		return nil, fmt.Errorf("segment %d has no columns", p.id)
+	}
+	s.cache.put(p.id, sd)
+	return sd, nil
+}
+
+// coldParts returns the segments of the query's site that overlap its
+// range, and the visits in memory.
+func (s *Store) coldParts(ctx context.Context, q Query) ([]coldPart, error) {
+	if !q.From.Before(q.To) {
+		return nil, nil
+	}
+	sgs, err := s.segments(ctx, s.reader(ctx), q.SiteID, q.From.Unix(), q.To.Unix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]coldPart, 0, len(sgs)+1)
 	for _, sg := range sgs {
-		sd := s.cache.get(sg.id)
-		if sd == nil {
-			if sd, err = segmentData(ctx, r, sg); err != nil {
-				return nil, err
-			}
-			if len(sd.blobs) == 0 && sg.visits > 0 {
-				return nil, fmt.Errorf("segment %d has no columns", sg.id)
-			}
-			s.cache.put(sg.id, sd)
-		}
-		out = append(out, sd)
+		out = append(out, coldPart{id: sg.id, first: sg.first, last: sg.last, sg: sg})
 	}
 	if hq, ok := ctx.Value(snapshotKey{}).(*hotQuery); ok && hq.sd != nil && hq.siteID == q.SiteID {
-		out = append(out, hq.sd)
+		out = append(out, coldPart{sd: hq.sd})
 	}
 	return out, nil
 }
@@ -440,65 +456,52 @@ func (d distinct) counts() map[int64]int64 {
 
 // coldEach runs fn on every segment of the query, with its scan.
 func (s *Store) coldEach(ctx context.Context, q Query, eventScope bool, fn func(sc *scan) error) error {
-	parts, err := s.coldParts(ctx, q)
-	if err != nil {
-		return err
-	}
-	defer s.cache.trim()
-	for _, sd := range parts {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sc, err := q.scan(sd, eventScope)
-		if err != nil {
-			return err
-		}
-		if err := fn(sc); err != nil {
-			return err
-		}
-	}
-	return nil
+	return memoEach(s, ctx, q, eventScope, "", func(sc *scan) (struct{}, error) { return struct{}{}, fn(sc) },
+		func(struct{}) {}, func(struct{}) int64 { return 0 })
 }
 
 // coldSummary adds the segments' totals to a.
 func (s *Store) coldSummary(ctx context.Context, q Query, a *totals) error {
 	from, to := q.From.Unix(), q.To.Unix()
-	if err := s.coldEach(ctx, q, false, func(sc *scan) error {
+	size := func(totals) int64 { return 64 }
+	if err := memoEach(s, ctx, q, false, "summary", func(sc *scan) (totals, error) {
+		var t totals
 		visitor, err := sc.sd.int32s("v.visitor")
 		if err != nil {
-			return err
+			return t, err
 		}
 		pv, _ := sc.sd.int32s("v.pageviews")
 		engaged, err := sc.sd.int32s("v.engaged")
 		if err != nil {
-			return err
+			return t, err
 		}
 		var seen distinct
 		err = sc.visits(from, to, func(i int) {
-			a.visits++
+			t.visits++
 			seen.add(0, visitor[i])
 			if pv[i] == 1 {
-				a.bounces++
+				t.bounces++
 			}
-			a.engaged += int64(engaged[i])
+			t.engaged += int64(engaged[i])
 		})
-		a.visitors += seen.counts()[0]
-		return err
-	}); err != nil {
+		t.visitors = seen.counts()[0]
+		return t, err
+	}, func(t totals) { a.add(t) }, size); err != nil {
 		return err
 	}
-	return s.coldEach(ctx, q, true, func(sc *scan) error {
+	return memoEach(s, ctx, q, true, "pageviews", func(sc *scan) (totals, error) {
+		var t totals
 		name, err := sc.sd.int32s("e.name")
 		if err != nil {
-			return err
+			return t, err
 		}
 		pageview := dictID(sc.sd, "e.name", "pageview")
-		return sc.events(from, to, func(i int, _ int32) {
+		return t, sc.events(from, to, func(i int, _ int32) {
 			if name[i] == pageview {
-				a.pageviews++
+				t.pageviews++
 			}
 		})
-	})
+	}, func(t totals) { a.add(t) }, size)
 }
 
 // dictID is the number of s in a column's dictionary, -1 if absent.
@@ -522,27 +525,44 @@ func bucketOf(starts []int64, end, t int64) int {
 	return i
 }
 
-// coldTimeseries adds the segments' totals per bucket to got.
-func (s *Store) coldTimeseries(ctx context.Context, q Query, starts []int64, got []totals) error {
+// coldTimeseries adds the segments' totals per bucket to got. Buckets
+// start at whole hours, days, weeks or months of the query's timezone, so
+// a segment's totals by bucket start are the same in every range; key
+// names the interval and timezone.
+func (s *Store) coldTimeseries(ctx context.Context, q Query, key string, starts []int64, got []totals) error {
 	from, to := q.From.Unix(), q.To.Unix()
-	if err := s.coldEach(ctx, q, false, func(sc *scan) error {
+	index := make(map[int64]int, len(starts))
+	for i, st := range starts {
+		index[st] = i
+	}
+	merge := func(byStart map[int64]totals) {
+		for st, t := range byStart {
+			if b, ok := index[st]; ok {
+				got[b].add(t)
+			}
+		}
+	}
+	size := func(m map[int64]totals) int64 { return 48 + 80*int64(len(m)) }
+	if err := memoEach(s, ctx, q, false, "series visits "+key, func(sc *scan) (map[int64]totals, error) {
+		out := map[int64]totals{}
 		start, _ := sc.sd.timesOf("v.start")
 		visitor, err := sc.sd.int32s("v.visitor")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		pv, _ := sc.sd.int32s("v.pageviews")
 		engaged, err := sc.sd.int32s("v.engaged")
 		if err != nil {
-			return err
+			return nil, err
 		}
+		local := make([]totals, len(starts))
 		var seen distinct
 		err = sc.visits(from, to, func(i int) {
 			b := bucketOf(starts, to, start[i])
 			if b < 0 {
 				return
 			}
-			g := &got[b]
+			g := &local[b]
 			g.visits++
 			seen.add(int32(b), visitor[i])
 			if pv[i] == 1 {
@@ -551,57 +571,70 @@ func (s *Store) coldTimeseries(ctx context.Context, q Query, starts []int64, got
 			g.engaged += int64(engaged[i])
 		})
 		for b, n := range seen.counts() {
-			got[b].visitors += n
+			local[b].visitors += n
 		}
-		return err
-	}); err != nil {
+		for b, t := range local {
+			if t.visits > 0 {
+				out[starts[b]] = t
+			}
+		}
+		return out, err
+	}, merge, size); err != nil {
 		return err
 	}
-	return s.coldEach(ctx, q, true, func(sc *scan) error {
+	return memoEach(s, ctx, q, true, "series pageviews "+key, func(sc *scan) (map[int64]totals, error) {
+		out := map[int64]totals{}
 		ts, _ := sc.sd.timesOf("e.ts")
 		name, err := sc.sd.int32s("e.name")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		pageview := dictID(sc.sd, "e.name", "pageview")
-		return sc.events(from, to, func(i int, _ int32) {
+		local := make([]int64, len(starts))
+		err = sc.events(from, to, func(i int, _ int32) {
 			if name[i] == pageview {
 				if b := bucketOf(starts, to, ts[i]); b >= 0 {
-					got[b].pageviews++
+					local[b]++
 				}
 			}
 		})
-	})
+		for b, n := range local {
+			if n > 0 {
+				out[starts[b]] = totals{pageviews: n}
+			}
+		}
+		return out, err
+	}, merge, size)
 }
 
 // coldBreakdown adds the segments' rows of a dimension to rows, by label.
 func (s *Store) coldBreakdown(ctx context.Context, q Query, dim string, rows map[string]*rowAgg) error {
 	from, to := q.From.Unix(), q.To.Unix()
 	if dim == "page" {
-		return s.coldEach(ctx, q, true, func(sc *scan) error {
+		return memoEach(s, ctx, q, true, "breakdown page", func(sc *scan) (packedRows, error) {
 			name, err := sc.sd.int32s("e.name")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			path, err := sc.sd.int32s("e.path")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			paths, err := sc.sd.dict("e.path")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			visitor, err := sc.sd.int32s("v.visitor")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			engaged, err := sc.sd.int32s("e.engaged")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			scroll, err := sc.sd.int32s("e.scroll")
 			if err != nil {
-				return err
+				return packedRows{}, err
 			}
 			pageview := dictID(sc.sd, "e.name", "pageview")
 			var seen distinct
@@ -622,44 +655,45 @@ func (s *Store) coldBreakdown(ctx context.Context, q Query, dim string, rows map
 					r.scrollN++
 				}
 			}); err != nil {
-				return err
+				return packedRows{}, err
 			}
 			for id, n := range seen.counts() {
 				byPath[id].visitors = n
 			}
+			var out []labeled
 			for id := range byPath {
 				if byPath[id].count > 0 {
-					rows[paths[id]] = rows[paths[id]].add(&byPath[id])
+					out = append(out, labeled{paths[id], byPath[id]})
 				}
 			}
-			return nil
-		})
+			return pack(out), nil
+		}, mergeLabeled(rows), labeledSize)
 	}
 	d, ok := DimensionByKey(dim)
 	if !ok || d.Col == "" {
 		return fmt.Errorf("invalid breakdown dimension %q", dim)
 	}
-	return s.coldEach(ctx, q, false, func(sc *scan) error {
+	return memoEach(s, ctx, q, false, "breakdown "+dim, func(sc *scan) (packedRows, error) {
 		ids, err := sc.sd.int32s("v." + d.Col)
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		labels, err := sc.sd.dict("v." + d.Col)
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		visitor, err := sc.sd.int32s("v.visitor")
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		var country []int32
 		var countries []string
 		if dim == "region" || dim == "city" {
 			if country, err = sc.sd.int32s("v.country"); err != nil {
-				return err
+				return packedRows{}, err
 			}
 			if countries, err = sc.sd.dict("v.country"); err != nil {
-				return err
+				return packedRows{}, err
 			}
 		}
 		var seen distinct
@@ -673,13 +707,14 @@ func (s *Store) coldBreakdown(ctx context.Context, q Query, dim string, rows map
 				r.hint = countries[country[i]]
 			}
 		}); err != nil {
-			return err
+			return packedRows{}, err
 		}
 		for id, n := range seen.counts() {
 			byID[id].visitors = n
 		}
+		var out []labeled
 		for id := range byID {
-			r := &byID[id]
+			r := byID[id]
 			if r.count == 0 {
 				continue
 			}
@@ -689,33 +724,33 @@ func (s *Store) coldBreakdown(ctx context.Context, q Query, dim string, rows map
 			} else if label == "" {
 				continue // unknown
 			}
-			rows[label] = rows[label].add(r)
+			out = append(out, labeled{label, r})
 		}
-		return nil
-	})
+		return pack(out), nil
+	}, mergeLabeled(rows), labeledSize)
 }
 
 // coldEvents adds the visitors, count and revenue of events to out, under
-// every label that labels emits for an event of the event scope.
-func (s *Store) coldEvents(ctx context.Context, q Query, labels func(sd *segData) (func(i int, emit func(string)), error), out map[string]*rowAgg) error {
+// every label that labels emits for an event of the event scope. key names
+// what labels emits, for the memo.
+func (s *Store) coldEvents(ctx context.Context, q Query, key string, labels func(sd *segData) (func(i int, emit func(string)), error), out map[string]*rowAgg) error {
 	from, to := q.From.Unix(), q.To.Unix()
-	return s.coldEach(ctx, q, true, func(sc *scan) error {
+	return memoEach(s, ctx, q, true, "events "+key, func(sc *scan) (packedRows, error) {
 		each, err := labels(sc.sd)
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		visitor, err := sc.sd.int32s("v.visitor")
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		revenue, err := sc.sd.revenue()
 		if err != nil {
-			return err
+			return packedRows{}, err
 		}
 		var seen distinct
 		index := map[string]int64{}
-		var local []rowAgg
-		var names []string
+		var local []labeled
 		var v int32
 		i := 0
 		emit := func(label string) {
@@ -723,10 +758,9 @@ func (s *Store) coldEvents(ctx context.Context, q Query, labels func(sd *segData
 			if !ok {
 				id = int64(len(local))
 				index[label] = id
-				local = append(local, rowAgg{})
-				names = append(names, label)
+				local = append(local, labeled{label: label})
 			}
-			r := &local[id]
+			r := &local[id].r
 			r.count++
 			seen.add(int32(id), visitor[v])
 			if rv := revenue[i]; !math.IsNaN(rv) {
@@ -737,41 +771,40 @@ func (s *Store) coldEvents(ctx context.Context, q Query, labels func(sd *segData
 			i, v = e, visit
 			each(e, emit)
 		}); err != nil {
-			return err
+			return packedRows{}, err
 		}
 		for id, n := range seen.counts() {
-			local[id].visitors = n
+			local[id].r.visitors = n
 		}
-		for id := range local {
-			out[names[id]] = out[names[id]].add(&local[id])
-		}
-		return nil
-	})
+		return pack(local), nil
+	}, mergeLabeled(out), labeledSize)
 }
 
-// coldFunnel adds the visitors who reached each step to reached.
-func (s *Store) coldFunnel(ctx context.Context, q Query, match []func(name, path string) bool, reached []int64) error {
+// coldFunnel adds the visitors who reached each step to reached; key names
+// the steps, for the memo.
+func (s *Store) coldFunnel(ctx context.Context, q Query, key string, match []func(name, path string) bool, reached []int64) error {
 	from, to := q.From.Unix(), q.To.Unix()
-	return s.coldEach(ctx, q, false, func(sc *scan) error {
+	return memoEach(s, ctx, q, false, "funnel "+key, func(sc *scan) ([]int64, error) {
+		out := make([]int64, len(match))
 		cols, err := sc.sd.cols3("e.visit", "e.name", "e.path")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		names, err := sc.sd.dict("e.name")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		paths, err := sc.sd.dict("e.path")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		visitor, err := sc.sd.int32s("v.visitor")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		in := make([]bool, sc.sd.visits)
 		if err := sc.visits(from, to, func(i int) { in[i] = true }); err != nil {
-			return err
+			return nil, err
 		}
 		// Events are in time order, so each visit's are too.
 		step := make([]int, sc.sd.visits)
@@ -786,14 +819,18 @@ func (s *Store) coldFunnel(ctx context.Context, q Query, match []func(name, path
 			}
 		}
 		for st, n := range seen.counts() {
-			reached[st] += n
+			out[st] += n
 		}
-		return nil
-	})
+		return out, nil
+	}, func(r []int64) {
+		for i, n := range r {
+			reached[i] += n
+		}
+	}, func(r []int64) int64 { return 24 + 8*int64(len(r)) })
 }
 
 // coldVitals adds the vitals of the segments' page loads to out.
-func (s *Store) coldVitals(ctx context.Context, q Query, out *[]vitalsRow) error {
+func (s *Store) coldVitals(ctx context.Context, q Query, out *vitalLoads) error {
 	from, to := q.From.Unix(), q.To.Unix()
 	var pageFilters []Filter
 	rest := q
@@ -805,28 +842,29 @@ func (s *Store) coldVitals(ctx context.Context, q Query, out *[]vitalsRow) error
 			rest.Filters = append(rest.Filters, f)
 		}
 	}
-	return s.coldEach(ctx, rest, false, func(sc *scan) error {
+	pk, _ := json.Marshal(pageFilters)
+	return memoEach(s, ctx, rest, false, "vitals "+string(pk), func(sc *scan) (*vitalSeg, error) {
 		ts, _ := sc.sd.timesOf("e.ts")
 		visit, err := sc.sd.int32s("e.visit")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		name, err := sc.sd.int32s("e.name")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		path, err := sc.sd.int32s("e.path")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		paths, err := sc.sd.dict("e.path")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		var m [5][]int32
-		for j, c := range segVitals {
-			if m[j], err = sc.sd.int32s("e." + c); err != nil {
-				return err
+		var m [5][]int32 // in the order of VitalMetrics
+		for j, metric := range VitalMetrics {
+			if m[j], err = sc.sd.int32s("e." + metric); err != nil {
+				return nil, err
 			}
 		}
 		pathOK := make([]bool, len(paths))
@@ -837,26 +875,28 @@ func (s *Store) coldVitals(ctx context.Context, q Query, out *[]vitalsRow) error
 			}
 		}
 		pageview := dictID(sc.sd, "e.name", "pageview")
+		local := &vitalSeg{}
+		ids := make([]int32, len(paths)) // segment path → local, + 1
 		for i, t := range ts {
 			if t < from || t >= to || name[i] != pageview || !sc.visitOK[visit[i]] || !pathOK[path[i]] {
 				continue
 			}
-			r := newVitalsRow(paths[path[i]])
-			any := false
-			for j, c := range segVitals {
-				if v := m[j][i]; v != null32 {
-					f := float64(v)
-					if c == "cls" {
-						f /= 1000
-					}
-					r.set(c, f)
-					any = true
-				}
+			reported := false
+			for j := range m {
+				reported = reported || m[j][i] != null32
 			}
-			if any {
-				*out = append(*out, r)
+			if !reported {
+				continue
+			}
+			if ids[path[i]] == 0 {
+				ids[path[i]] = local.pathID(paths[path[i]]) + 1
+			}
+			local.path = append(local.path, ids[path[i]]-1)
+			for j := range m {
+				local.vals[j] = append(local.vals[j], m[j][i])
 			}
 		}
-		return nil
-	})
+		local.index = nil // not needed once built
+		return local, nil
+	}, out.add, (*vitalSeg).size)
 }

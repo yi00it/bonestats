@@ -42,9 +42,10 @@ type Store struct {
 	db    *sql.DB
 	rdb   *sql.DB
 	cdb   *sql.DB
-	cache *segCache // segments recently read by queries
-	hot   *hotStore // the recent visits in memory
-	noHot bool      // tests: read every row with SQL, as before
+	cache *segCache  // segments recently read by queries
+	memo  *memoCache // results of whole segments
+	hot   *hotStore  // the recent visits in memory
+	noHot bool       // tests: read every row with SQL, as before
 }
 
 // readers is the size of the dashboard's read-only pool, collectReaders
@@ -144,7 +145,7 @@ CREATE INDEX IF NOT EXISTS vitals_unlinked_site_ts ON vitals_unlinked(site_id, t
 -- the times of its visits and events, so queries skip segments outside
 -- their range.
 CREATE TABLE IF NOT EXISTS segments (
-	id          INTEGER PRIMARY KEY,
+	id          INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: caches go by id
 	site_id     INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
 	day         TEXT NOT NULL,    -- the visits' local day of start, YYYY-MM-DD
 	first       INTEGER NOT NULL,
@@ -295,7 +296,7 @@ func Open(path string) (*Store, error) {
 	// SQLite allows a single writer; one connection avoids SQLITE_BUSY churn
 	// and is plenty for this workload.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, cache: newSegCache(SegmentCacheSize), hot: newHotStore()}
+	s := &Store{db: db, cache: newSegCache(SegmentCacheSize), memo: newMemoCache(MemoSize), hot: newHotStore()}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)

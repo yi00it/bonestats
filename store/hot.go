@@ -296,13 +296,16 @@ func (h *hotSite) segData() *segData {
 	}
 	sd := newSegData(len(h.vIDs), len(h.eIDs), nil)
 	sd.times["v.start"] = append([]int64(nil), h.vStart...)
-	sd.times["e.ts"] = append([]int64(nil), h.eTS...)
-	sd.money = append([]float64(nil), h.money...)
 	for name, c := range h.vInt {
 		sd.ints[name] = append([]int32(nil), c...)
 	}
+	// Events are in time order, as in a segment: funnels follow it. They
+	// arrive about in order, so this rarely sorts.
+	order := h.eventOrder()
+	sd.times["e.ts"] = pick(h.eTS, order)
+	sd.money = pick(h.money, order)
 	for name, c := range h.eInt {
-		sd.ints[name] = append([]int32(nil), c...)
+		sd.ints[name] = pick(c, order)
 	}
 	for _, name := range append(hotVisitInts, hotEventInts...) {
 		if sd.ints[name] == nil { // no rows yet
@@ -321,6 +324,39 @@ func (h *hotSite) segData() *segData {
 	sd.size = 0
 	h.snap = sd
 	return sd
+}
+
+// eventOrder returns the events' indexes in the order of their time and
+// row, nil if they are in that order.
+func (h *hotSite) eventOrder() []int32 {
+	before := func(i, j int32) bool {
+		return h.eTS[i] < h.eTS[j] || h.eTS[i] == h.eTS[j] && h.eIDs[i] < h.eIDs[j]
+	}
+	sorted := true
+	for i := 1; i < len(h.eIDs) && sorted; i++ {
+		sorted = !before(int32(i), int32(i-1))
+	}
+	if sorted {
+		return nil
+	}
+	order := make([]int32, len(h.eIDs))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	sort.Slice(order, func(a, b int) bool { return before(order[a], order[b]) })
+	return order
+}
+
+// pick copies vals in order, or as they are for a nil order.
+func pick[T any](vals []T, order []int32) []T {
+	if order == nil {
+		return append([]T(nil), vals...)
+	}
+	out := make([]T, len(order))
+	for i, j := range order {
+		out[i] = vals[j]
+	}
+	return out
 }
 
 // hotQuery is what a query's snapshot holds of the copy.

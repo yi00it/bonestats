@@ -25,7 +25,7 @@ const segmentCols = `id, site_id, day, first, last, visits, events, first_human`
 type segment struct {
 	id, siteID     int64
 	day            string
-	first, last    int64 // the earliest start and latest time of its visits and events
+	first, last    int64 // the earliest and latest start of its visits and time of its events: what queries go by
 	visits, events int
 	firstHuman     sql.NullInt64 // start of the first visit that counts
 }
@@ -287,7 +287,7 @@ func buildSegment(visits []segVisit, events []segEvent) (*builtSegment, error) {
 	}
 	b := &builtSegment{blobs: blobs, first: visits[0].start, last: math.MinInt64, visits: len(visits), events: len(events)}
 	for _, v := range visits {
-		b.first, b.last = min(b.first, v.start), max(b.last, v.lastSeen)
+		b.first, b.last = min(b.first, v.start), max(b.last, v.start)
 		if v.human && !b.firstHuman.Valid {
 			b.firstHuman = sql.NullInt64{Int64: v.start, Valid: true}
 		}
