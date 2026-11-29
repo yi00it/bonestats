@@ -179,6 +179,12 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	httpServer.Shutdown(shutdownCtx)
+	// Beacons that arrived are stored before the database closes.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancelDrain()
+	if err := collector.Close(drainCtx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
 }
 
 func boolEnv(key string) bool {

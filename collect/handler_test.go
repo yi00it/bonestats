@@ -36,6 +36,7 @@ func TestBeaconSurvivesDisconnect(t *testing.T) {
 		r.Header.Set("Origin", "https://example.com")
 		w := httptest.NewRecorder()
 		c.ServeHTTP(w, r)
+		c.Flush()
 		if w.Code != 202 {
 			t.Fatalf("status = %d", w.Code)
 		}
@@ -56,6 +57,7 @@ func beacon(c *Collector, body string) {
 	r.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/131.0")
 	r.RemoteAddr = "203.0.113.9:5000"
 	c.ServeHTTP(httptest.NewRecorder(), r)
+	c.Flush()
 }
 
 // A flood from one client is cut off, and vitals without a visit are not
@@ -174,6 +176,7 @@ func TestPrivacySignals(t *testing.T) {
 				r.Header.Set(h, "1")
 				r.RemoteAddr = "203.0.113.9:5000"
 				c.ServeHTTP(httptest.NewRecorder(), r)
+				c.Flush()
 			}
 		}
 
@@ -212,6 +215,7 @@ func TestVisitsWithoutEngagementAreHidden(t *testing.T) {
 		r.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/131.0")
 		r.RemoteAddr = ip + ":5000"
 		c.ServeHTTP(httptest.NewRecorder(), r)
+		c.Flush()
 	}
 	// no leave beacon at all
 	send("203.0.113.1", `{"d":"example.com","n":"pageview","p":"/a","w":1200}`)

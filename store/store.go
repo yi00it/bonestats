@@ -31,16 +31,23 @@ const MinEngaged = time.Second
 
 const schemaVersion = 8
 
-// Store uses two pools: db, the single writer, and rdb, read-only
-// connections for dashboard queries. With WAL, readers never block the
-// writer, so slow dashboard queries can't hold up incoming beacons.
+// Store uses three pools: db, the single writer; rdb, read-only connections
+// for dashboard queries; and cdb, read-only connections for the collector.
+// With WAL, readers never block the writer or each other, and the collector
+// never waits for a connection that slow dashboard queries hold, so they
+// can't hold up incoming beacons.
 type Store struct {
 	db  *sql.DB
 	rdb *sql.DB
+	cdb *sql.DB
 }
 
-// readers is the size of the read-only pool.
-const readers = 4
+// readers is the size of the dashboard's read-only pool, collectReaders
+// the collector's. The collector's reads are single indexed lookups.
+const (
+	readers        = 4
+	collectReaders = 2
+)
 
 // Visit-level attributes live on sessions (they describe where a visit came
 // from and on what device), so filtering by them covers every pageview of the
@@ -260,14 +267,24 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	// Opened after the migration has switched the file to WAL.
-	rdb, err := sql.Open("sqlite", "file:"+path+"?"+pragmas+"&_pragma=query_only(1)")
-	if err != nil {
+	readOnly := func(n int) (*sql.DB, error) {
+		r, err := sql.Open("sqlite", "file:"+path+"?"+pragmas+"&_pragma=query_only(1)")
+		if err != nil {
+			return nil, err
+		}
+		r.SetMaxOpenConns(n)
+		r.SetMaxIdleConns(n)
+		return r, nil
+	}
+	if s.rdb, err = readOnly(readers); err != nil {
 		db.Close()
 		return nil, err
 	}
-	rdb.SetMaxOpenConns(readers)
-	rdb.SetMaxIdleConns(readers)
-	s.rdb = rdb
+	if s.cdb, err = readOnly(collectReaders); err != nil {
+		s.rdb.Close()
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -290,7 +307,7 @@ func restrictFiles(path string) error {
 }
 
 func (s *Store) Close() error {
-	return errors.Join(s.rdb.Close(), s.db.Close())
+	return errors.Join(s.cdb.Close(), s.rdb.Close(), s.db.Close())
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -554,10 +571,12 @@ func (s *Store) Sites(ctx context.Context) ([]Site, error) {
 	return out, rows.Err()
 }
 
+// SiteByDomain finds a site by its normalized domain. The collector calls
+// it for every beacon, so it reads from the collector's pool.
 func (s *Store) SiteByDomain(ctx context.Context, domain string) (Site, error) {
 	var st Site
 	var created int64
-	err := s.rdb.QueryRowContext(ctx, `SELECT id, domain, created_at FROM sites WHERE domain = ?`, domain).
+	err := s.cdb.QueryRowContext(ctx, `SELECT id, domain, created_at FROM sites WHERE domain = ?`, domain).
 		Scan(&st.ID, &st.Domain, &created)
 	st.CreatedAt = time.Unix(created, 0)
 	return st, err
@@ -587,7 +606,20 @@ func (s *Store) AddSite(ctx context.Context, domain string) error {
 	return err
 }
 
+// DeleteSite removes a site and all its data. The bulk of the data goes in
+// chunks (see deleteBatch); deleting the site row at the end takes the
+// rest, including beacons stored while the delete ran.
 func (s *Store) DeleteSite(ctx context.Context, id int64) error {
+	for _, q := range []string{
+		`DELETE FROM events WHERE id IN (SELECT id FROM events WHERE site_id = ? LIMIT ?)`,
+		`DELETE FROM vitals WHERE id IN (SELECT id FROM vitals WHERE site_id = ? LIMIT ?)`,
+		`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE site_id = ? LIMIT ?)`,
+		`DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE site_id = ? LIMIT ?)`,
+	} {
+		if _, err := s.deleteChunks(ctx, q, id); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sites WHERE id = ?`, id)
 	return err
 }
@@ -697,9 +729,9 @@ func currentSession(ctx context.Context, q querier, siteID, visitor, now int64) 
 }
 
 // HasCurrentVisit reports whether the visitor has a visit that is still
-// going on.
+// going on. The collector calls it, so it reads from the collector's pool.
 func (s *Store) HasCurrentVisit(ctx context.Context, siteID, visitor int64, now time.Time) (bool, error) {
-	_, err := currentSession(ctx, s.rdb, siteID, visitor, now.Unix())
+	_, err := currentSession(ctx, s.cdb, siteID, visitor, now.Unix())
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1033,22 +1065,33 @@ func (s *Store) CheckPassword(ctx context.Context, fingerprint []byte) (changed 
 // ---- retention ----
 
 // Prune deletes all data older than the cutoff and returns the number of
-// deleted events.
+// deleted events. It goes site by site, in chunks (see deleteBatch), so
+// each step can use the site's time index.
 func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 	cut := before.Unix()
-	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, cut)
+	sites, err := s.Sites(ctx)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE last_seen < ?`, cut); err != nil {
-		return n, err
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM vitals WHERE ts < ?`, cut); err != nil {
-		return n, err
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM imported WHERE ts < ?`, cut); err != nil {
-		return n, err
+	var n int64
+	for _, site := range sites {
+		deleted, err := s.deleteChunks(ctx, `DELETE FROM events WHERE id IN
+			(SELECT id FROM events WHERE site_id = ? AND ts < ? LIMIT ?)`, site.ID, cut)
+		n += deleted
+		if err != nil {
+			return n, err
+		}
+		// A visit's last_seen is never before its start, so the index on
+		// started_at finds every candidate.
+		for _, q := range []string{
+			`DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE site_id = ?1 AND started_at < ?2 AND last_seen < ?2 LIMIT ?3)`,
+			`DELETE FROM vitals WHERE id IN (SELECT id FROM vitals WHERE site_id = ?1 AND ts < ?2 LIMIT ?3)`,
+			`DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE site_id = ?1 AND ts < ?2 LIMIT ?3)`,
+		} {
+			if _, err := s.deleteChunks(ctx, q, site.ID, cut); err != nil {
+				return n, err
+			}
+		}
 	}
 	return n, nil
 }

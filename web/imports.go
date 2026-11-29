@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -135,13 +136,21 @@ func (s *Server) uploadImport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// longWrite prepares a request for a delete that may take minutes, as it
+// goes in chunks: the response may come later than the server's usual
+// timeout, and the delete finishes even if the browser stops waiting.
+func longWrite(w http.ResponseWriter, r *http.Request) context.Context {
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Hour))
+	return context.WithoutCancel(r.Context())
+}
+
 func (s *Server) deleteImport(w http.ResponseWriter, r *http.Request) {
 	site, ok := s.siteFromPath(w, r)
 	if !ok {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("iid"), 10, 64)
-	if err := s.store(r).DeleteImport(r.Context(), site.ID, id); err != nil {
+	if err := s.store(r).DeleteImport(longWrite(w, r), site.ID, id); err != nil {
 		serverError(w, err)
 		return
 	}

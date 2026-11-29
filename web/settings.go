@@ -62,7 +62,7 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.store(r).DeleteSite(r.Context(), id); err != nil {
+	if err := s.store(r).DeleteSite(longWrite(w, r), id); err != nil {
 		serverError(w, err)
 		return
 	}

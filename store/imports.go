@@ -54,28 +54,56 @@ func (s *Store) HasImportedTotals(ctx context.Context, siteID int64, from, to ti
 	return n > 0, err
 }
 
-// DeleteImport removes an import and everything it brought in.
+// DeleteImport removes an import and everything it brought in, in chunks
+// (see deleteBatch). The import is marked incomplete first, so if the
+// delete is cut short it is listed as incomplete and can be deleted again.
 func (s *Store) DeleteImport(ctx context.Context, siteID, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	res, err := s.db.ExecContext(ctx, `UPDATE imports SET complete = 0 WHERE id = ? AND site_id = ?`, id, siteID)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM imports WHERE id = ? AND site_id = ?`, id, siteID).Scan(&n); err != nil || n == 0 {
-		return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
 	}
-	for _, q := range []string{
-		`DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE import_id = ?)`,
-		`DELETE FROM sessions WHERE import_id = ?`,
-		`DELETE FROM imported WHERE import_id = ?`,
-		`DELETE FROM imports WHERE id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+	// A visit and its events go in the same transaction. Visits have a few
+	// events each, so a chunk of visits is smaller than deleteBatch.
+	visits := max(1, deleteBatch/5)
+	for {
+		n, err := s.deleteImportedVisits(ctx, id, visits)
+		if err != nil {
 			return err
 		}
+		if n < int64(visits) {
+			break
+		}
 	}
-	return tx.Commit()
+	if _, err := s.deleteChunks(ctx, `DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE import_id = ? LIMIT ?)`, id); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM imports WHERE id = ?`, id)
+	return err
+}
+
+// deleteImportedVisits deletes up to n visits of an import with their
+// events, and returns how many visits it deleted.
+func (s *Store) deleteImportedVisits(ctx context.Context, importID int64, n int) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// Both statements pick the same visits: the first ones by id, within
+	// one transaction.
+	const chunk = `SELECT id FROM sessions WHERE import_id = ?1 ORDER BY id LIMIT ?2`
+	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE session_id IN (`+chunk+`)`, importID, n); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id IN (`+chunk+`)`, importID, n)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+	return deleted, tx.Commit()
 }
 
 // NativeStart returns when the site's first visit recorded by bonestats
@@ -114,19 +142,22 @@ type ImportedRow struct {
 }
 
 // An ImportWriter writes one import in batches, so incoming beacons aren't
-// held up for long. Call Finish when done, or Abort to remove what was
-// written.
+// held up for long: a batch is collected in memory while the file is read,
+// and only then written, in one short transaction. Call Finish when done,
+// or Abort to remove what was written.
 type ImportWriter struct {
 	s                 *Store
 	ctx               context.Context
 	id, siteID        int64
-	tx                *sql.Tx
-	pending           int
+	batchVisits       []ImportedVisit
+	batchRows         []ImportedRow
+	pending           int // rows the batch will insert
 	first, last       string
 	visits, pageviews int64
 }
 
-const importBatch = 2000
+// importBatch is how many rows one batch inserts.
+var importBatch = 2000
 
 // BeginImport starts an import for the site.
 func (s *Store) BeginImport(ctx context.Context, siteID int64, source string) (*ImportWriter, error) {
@@ -140,30 +171,40 @@ func (s *Store) BeginImport(ctx context.Context, siteID int64, source string) (*
 
 func (w *ImportWriter) ID() int64 { return w.id }
 
-func (w *ImportWriter) begin() error {
-	if w.tx != nil {
-		return nil
-	}
-	tx, err := w.s.db.BeginTx(w.ctx, nil)
-	w.tx = tx
-	return err
-}
-
-func (w *ImportWriter) step() error {
-	w.pending++
+// add counts n rows into the batch and writes it once it is full.
+func (w *ImportWriter) add(n int) error {
+	w.pending += n
 	if w.pending < importBatch {
 		return nil
 	}
 	return w.flush()
 }
 
+// flush writes the batch.
 func (w *ImportWriter) flush() error {
-	if w.tx == nil {
+	if w.pending == 0 {
 		return nil
 	}
-	err := w.tx.Commit()
-	w.tx, w.pending = nil, 0
-	return err
+	tx, err := w.s.db.BeginTx(w.ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, v := range w.batchVisits {
+		if err := w.insertVisit(tx, v); err != nil {
+			return err
+		}
+	}
+	for _, r := range w.batchRows {
+		if err := w.insertRow(tx, r); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	w.batchVisits, w.batchRows, w.pending = w.batchVisits[:0], w.batchRows[:0], 0
+	return nil
 }
 
 func (w *ImportWriter) seen(day string) {
@@ -182,9 +223,23 @@ func (w *ImportWriter) AddVisit(v ImportedVisit, loc *time.Location) error {
 	if len(v.Events) == 0 {
 		return nil
 	}
-	if err := w.begin(); err != nil {
-		return err
+	var pageviews int64
+	for _, e := range v.Events {
+		if e.Name == "pageview" {
+			pageviews++
+		}
 	}
+	if pageviews > 0 {
+		w.visits++
+	}
+	w.pageviews += pageviews
+	w.seen(v.Events[0].Time.In(loc).Format("2006-01-02"))
+	w.seen(v.Events[len(v.Events)-1].Time.In(loc).Format("2006-01-02"))
+	w.batchVisits = append(w.batchVisits, v)
+	return w.add(1 + len(v.Events))
+}
+
+func (w *ImportWriter) insertVisit(tx *sql.Tx, v ImportedVisit) error {
 	var pageviews, engaged int64
 	entry, exit := "", ""
 	for _, e := range v.Events {
@@ -202,7 +257,7 @@ func (w *ImportWriter) AddVisit(v ImportedVisit, loc *time.Location) error {
 	}
 	start, end := v.Events[0].Time, v.Events[len(v.Events)-1].Time
 	a := v.Visit
-	res, err := w.tx.ExecContext(w.ctx, `
+	res, err := tx.ExecContext(w.ctx, `
 		INSERT INTO sessions(site_id, visitor, started_at, last_seen, pageviews, entry_path, exit_path,
 			referrer, referrer_url, channel, utm_source, utm_medium, utm_campaign, utm_term, utm_content,
 			country, region, city, browser, browser_version, os, os_version, device, screen, human, engaged, import_id)
@@ -220,39 +275,32 @@ func (w *ImportWriter) AddVisit(v ImportedVisit, loc *time.Location) error {
 			b, _ := json.Marshal(e.Props)
 			props = string(b)
 		}
-		if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO events(site_id, ts, visitor, session_id, name, path, props, engaged)
+		if _, err := tx.ExecContext(w.ctx, `INSERT INTO events(site_id, ts, visitor, session_id, name, path, props, engaged)
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`, w.siteID, e.Time.Unix(), v.Visitor, sid, e.Name, e.Path, props, e.Engaged); err != nil {
 			return err
 		}
 	}
-	if pageviews > 0 {
-		w.visits++
-	}
-	w.pageviews += pageviews
-	w.seen(start.In(loc).Format("2006-01-02"))
-	w.seen(end.In(loc).Format("2006-01-02"))
-	return w.step()
+	return nil
 }
 
 // AddRow stores one row of daily totals.
 func (w *ImportWriter) AddRow(r ImportedRow) error {
-	if err := w.begin(); err != nil {
-		return err
-	}
-	day := r.Day.Format("2006-01-02")
-	noon := time.Date(r.Day.Year(), r.Day.Month(), r.Day.Day(), 12, 0, 0, 0, r.Day.Location())
-	if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO imported(import_id, site_id, ts, dim, value, hint, visitors, visits, pageviews,
-		bounces, duration, count, time_total, time_n, scroll_total, scroll_n) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.id, w.siteID, noon.Unix(), r.Dim, r.Value, r.Hint, r.Visitors, r.Visits, r.Pageviews, r.Bounces, r.Duration, r.Count,
-		r.TimeTotal, r.TimeN, r.ScrollTotal, r.ScrollN); err != nil {
-		return err
-	}
 	if r.Dim == "" {
 		w.visits += r.Visits
 		w.pageviews += r.Pageviews
-		w.seen(day)
+		w.seen(r.Day.Format("2006-01-02"))
 	}
-	return w.step()
+	w.batchRows = append(w.batchRows, r)
+	return w.add(1)
+}
+
+func (w *ImportWriter) insertRow(tx *sql.Tx, r ImportedRow) error {
+	noon := time.Date(r.Day.Year(), r.Day.Month(), r.Day.Day(), 12, 0, 0, 0, r.Day.Location())
+	_, err := tx.ExecContext(w.ctx, `INSERT INTO imported(import_id, site_id, ts, dim, value, hint, visitors, visits, pageviews,
+		bounces, duration, count, time_total, time_n, scroll_total, scroll_n) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.id, w.siteID, noon.Unix(), r.Dim, r.Value, r.Hint, r.Visitors, r.Visits, r.Pageviews, r.Bounces, r.Duration, r.Count,
+		r.TimeTotal, r.TimeN, r.ScrollTotal, r.ScrollN)
+	return err
 }
 
 // Finish commits the rest and marks the import complete. It fails if the
@@ -282,10 +330,7 @@ func (w *ImportWriter) Finish() (Import, error) {
 
 // Abort removes everything this import wrote.
 func (w *ImportWriter) Abort() {
-	if w.tx != nil {
-		w.tx.Rollback()
-		w.tx = nil
-	}
+	w.batchVisits, w.batchRows, w.pending = nil, nil, 0
 	// The request may be gone; clean up regardless.
 	ctx := context.WithoutCancel(w.ctx)
 	if err := w.s.DeleteImport(ctx, w.siteID, w.id); err != nil {

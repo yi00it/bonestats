@@ -112,6 +112,42 @@ func TestReadsDoNotBlockWrites(t *testing.T) {
 	}
 }
 
+// Dashboards that hold every connection of the read pool must not hold up
+// the collector's lookups: beacons wait at most 10 seconds and are then lost.
+func TestBusyDashboardDoesNotBlockCollector(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.AddSite(ctx, "example.com")
+
+	for range readers { // every dashboard connection busy, like slow queries
+		rows, err := s.rdb.QueryContext(ctx, `SELECT id FROM sites`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	site, err := s.SiteByDomain(cctx, "example.com")
+	if err != nil {
+		t.Fatalf("site lookup blocked by busy dashboards: %v", err)
+	}
+	if _, err := s.HasCurrentVisit(cctx, site.ID, 1, time.Now()); err != nil {
+		t.Fatalf("visit lookup blocked by busy dashboards: %v", err)
+	}
+	if err := s.RecordEvent(cctx, Event{SiteID: site.ID, Time: time.Now(), Visitor: 1, Name: "pageview", Path: "/"}); err != nil {
+		t.Fatalf("write blocked by busy dashboards: %v", err)
+	}
+	if _, err := s.cdb.ExecContext(ctx, `DELETE FROM sites`); err == nil {
+		t.Error("collector's read-only pool accepted a write")
+	}
+}
+
 func TestDatabaseIsPrivate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	os.WriteFile(path, nil, 0o644) // an existing, world-readable file is tightened too
