@@ -77,6 +77,9 @@ func (s *Store) DeleteImport(ctx context.Context, siteID, id int64) error {
 			break
 		}
 	}
+	if _, _, err := s.rewriteSegments(ctx, siteID, nil, func(v segVisit) bool { return v.importID != id }, nil); err != nil {
+		return err
+	}
 	if _, err := s.deleteChunks(ctx, `DELETE FROM imported WHERE rowid IN (SELECT rowid FROM imported WHERE import_id = ? LIMIT ?)`, id); err != nil {
 		return err
 	}

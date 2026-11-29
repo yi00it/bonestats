@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"bytes"
+	"compress/flate"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+)
+
+// A segment holds the visits and events of one site's day once they can no
+// longer change, column by column instead of row by row: every column is a
+// run of varints, compressed on its own. Strings become numbers into a
+// dictionary of the segment, times are stored as the difference to the row
+// before, and the visitor hash becomes a number within the segment, so the
+// hash itself is gone. Analytics columns repeat a lot, so this is about 20
+// times smaller than the rows were, and a query only reads and unpacks the
+// columns it needs.
+//
+// The segments live in the database (see archive.go), so it stays one file,
+// and moving a day into a segment is one transaction.
+
+// segmentFormat is the version of the encoding, stored with each segment.
+const segmentFormat = 1
+
+// visitStrCols are the string attributes of a visit, in sessions' names.
+var visitStrCols = [...]string{"entry_path", "exit_path", "referrer", "referrer_url", "channel",
+	"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "country", "region", "city",
+	"browser", "browser_version", "os", "os_version", "device", "screen"}
+
+const nVisitStr = len(visitStrCols)
+
+// segVisit is a visit as a segment stores it. id is its row in SQLite and
+// is not stored.
+type segVisit struct {
+	id                 int64
+	start, lastSeen    int64
+	visitor            int64 // the hash in SQLite, a number in a segment
+	pageviews, engaged int64
+	human              bool
+	importID           int64 // 0 = not imported
+	str                [nVisitStr]string
+}
+
+// segEvent is an event as a segment stores it; visit is the index of its
+// visit in the segment's visits.
+type segEvent struct {
+	visit           int
+	ts              int64
+	name, path      string
+	props           *string
+	revenue         *float64
+	scroll, engaged *int64
+	vitals          [5]*int64 // in the order of segVitals, as stored in events
+}
+
+// segVitals are the vitals columns of events.
+var segVitals = [5]string{"lcp", "cls", "inp", "fcp", "ttfb"}
+
+// How a column's values are written. Every value is a varint after this.
+type colKind int
+
+const (
+	kindInt   colKind = iota // the value
+	kindDelta                // the difference to the value before
+	kindNull                 // 0 = NULL, else the value + 1
+)
+
+// nullValue is a NULL of a kindNull column once decoded.
+const nullValue = math.MinInt64
+
+// segColumns are the stored columns and how they are written. String
+// columns hold dictionary numbers; dict names the dictionary.
+var segColumns = func() map[string]colKind {
+	m := map[string]colKind{
+		"v.start": kindDelta, "v.length": kindInt, "v.visitor": kindInt, "v.pageviews": kindInt,
+		"v.engaged": kindInt, "v.human": kindInt, "v.import": kindInt,
+		"e.ts": kindDelta, "e.visit": kindDelta, "e.name": kindInt, "e.path": kindInt, "e.props": kindNull,
+		"e.revenue": kindNull, "e.scroll": kindNull, "e.engaged": kindNull,
+	}
+	for _, c := range visitStrCols {
+		m["v."+c] = kindInt
+	}
+	for _, c := range segVitals {
+		m["e."+c] = kindNull
+	}
+	return m
+}()
+
+// dictOf is the dictionary a string column uses. Pages share one.
+func dictOf(col string) string {
+	switch col {
+	case "v.entry_path", "v.exit_path", "e.path":
+		return "d.path"
+	case "e.name":
+		return "d.name"
+	case "e.props":
+		return "d.props"
+	}
+	return "d." + col[2:]
+}
+
+// colWriter collects the varints of a column.
+type colWriter struct {
+	kind colKind
+	buf  []byte
+	prev int64
+}
+
+func (w *colWriter) put(v int64) {
+	if w.kind == kindDelta {
+		v, w.prev = v-w.prev, v
+	}
+	w.buf = binary.AppendVarint(w.buf, v)
+}
+
+func (w *colWriter) putNull(v int64, valid bool) {
+	if !valid {
+		w.buf = binary.AppendUvarint(w.buf, 0)
+		return
+	}
+	// The zigzag of v, then + 1. Every int64 fits, as uint64 wraps.
+	w.buf = binary.AppendUvarint(w.buf, uint64(v<<1^v>>63)+1)
+}
+
+// dictWriter numbers the distinct strings of a dictionary.
+type dictWriter struct {
+	ids  map[string]int64
+	list []string
+}
+
+func (d *dictWriter) id(s string) int64 {
+	if id, ok := d.ids[s]; ok {
+		return id
+	}
+	id := int64(len(d.list))
+	d.ids[s] = id
+	d.list = append(d.list, s)
+	return id
+}
+
+// encodeSegment writes visits (in start order) and their events (in time
+// order) as compressed columns and dictionaries, keyed by name.
+func encodeSegment(visits []segVisit, events []segEvent) (map[string][]byte, error) {
+	cols := map[string]*colWriter{}
+	col := func(name string) *colWriter {
+		w := cols[name]
+		if w == nil {
+			w = &colWriter{kind: segColumns[name]}
+			cols[name] = w
+		}
+		return w
+	}
+	dicts := map[string]*dictWriter{}
+	str := func(column, s string) int64 {
+		name := dictOf(column)
+		d := dicts[name]
+		if d == nil {
+			d = &dictWriter{ids: map[string]int64{}}
+			dicts[name] = d
+		}
+		return d.id(s)
+	}
+	visitors := map[int64]int64{}
+	for i, v := range visits {
+		if i > 0 && v.start < visits[i-1].start {
+			return nil, errors.New("segment: visits out of order")
+		}
+		n, ok := visitors[v.visitor]
+		if !ok {
+			n = int64(len(visitors))
+			visitors[v.visitor] = n
+		}
+		col("v.start").put(v.start)
+		col("v.length").put(v.lastSeen - v.start)
+		col("v.visitor").put(n)
+		col("v.pageviews").put(v.pageviews)
+		col("v.engaged").put(v.engaged)
+		col("v.human").put(b2i(v.human))
+		col("v.import").put(v.importID)
+		for j, c := range visitStrCols {
+			col("v." + c).put(str("v."+c, v.str[j]))
+		}
+	}
+	for i, e := range events {
+		if i > 0 && e.ts < events[i-1].ts {
+			return nil, errors.New("segment: events out of order")
+		}
+		if e.visit < 0 || e.visit >= len(visits) {
+			return nil, fmt.Errorf("segment: event of visit %d of %d", e.visit, len(visits))
+		}
+		col("e.ts").put(e.ts)
+		col("e.visit").put(int64(e.visit))
+		col("e.name").put(str("e.name", e.name))
+		col("e.path").put(str("e.path", e.path))
+		if e.props != nil {
+			col("e.props").putNull(str("e.props", *e.props), true)
+		} else {
+			col("e.props").putNull(0, false)
+		}
+		if e.revenue != nil {
+			// + 0 turns -0 into 0: its bits are nullValue's.
+			col("e.revenue").putNull(int64(math.Float64bits(*e.revenue+0)), true)
+		} else {
+			col("e.revenue").putNull(0, false)
+		}
+		putPtr(col("e.scroll"), e.scroll)
+		putPtr(col("e.engaged"), e.engaged)
+		for j, c := range segVitals {
+			putPtr(col("e."+c), e.vitals[j])
+		}
+	}
+
+	out := map[string][]byte{}
+	for name, w := range cols {
+		b, err := deflate(w.buf)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = b
+	}
+	for name, d := range dicts {
+		var raw []byte
+		raw = binary.AppendUvarint(raw, uint64(len(d.list)))
+		for _, s := range d.list {
+			raw = binary.AppendUvarint(raw, uint64(len(s)))
+			raw = append(raw, s...)
+		}
+		b, err := deflate(raw)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = b
+	}
+	return out, nil
+}
+
+func putPtr(w *colWriter, v *int64) {
+	if v != nil {
+		w.putNull(*v, true)
+	} else {
+		w.putNull(0, false)
+	}
+}
+
+func b2i(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func deflate(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := flate.NewWriter(&buf, flate.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(b); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func inflate(b []byte) ([]byte, error) {
+	return io.ReadAll(flate.NewReader(bytes.NewReader(b)))
+}
+
+// segData is a stored segment: its columns are unpacked when first used.
+type segData struct {
+	visits, events int
+	blobs          map[string][]byte
+	cols           map[string][]int64
+	dicts          map[string][]string
+}
+
+func newSegData(visits, events int, blobs map[string][]byte) *segData {
+	return &segData{visits: visits, events: events, blobs: blobs, cols: map[string][]int64{}, dicts: map[string][]string{}}
+}
+
+// col returns the values of a column; NULLs of kindNull columns are
+// nullValue. A column the segment lacks reads as zeros (or NULLs), so
+// columns can be added in later formats.
+func (sd *segData) col(name string) ([]int64, error) {
+	if v, ok := sd.cols[name]; ok {
+		return v, nil
+	}
+	kind, ok := segColumns[name]
+	if !ok {
+		return nil, fmt.Errorf("segment: no column %s", name)
+	}
+	n := sd.visits
+	if name[0] == 'e' {
+		n = sd.events
+	}
+	vals := make([]int64, n)
+	if blob, ok := sd.blobs[name]; ok {
+		raw, err := inflate(blob)
+		if err != nil {
+			return nil, fmt.Errorf("segment: %s: %w", name, err)
+		}
+		var prev int64
+		for i := range vals {
+			var v int64
+			var k int
+			if kind == kindNull {
+				var u uint64
+				u, k = binary.Uvarint(raw)
+				if u == 0 {
+					v = nullValue
+				} else {
+					u--
+					v = int64(u>>1) ^ -int64(u&1)
+				}
+			} else {
+				v, k = binary.Varint(raw)
+				if kind == kindDelta {
+					v += prev
+					prev = v
+				}
+			}
+			if k <= 0 {
+				return nil, fmt.Errorf("segment: %s: short column", name)
+			}
+			vals[i] = v
+			raw = raw[k:]
+		}
+		if len(raw) != 0 {
+			return nil, fmt.Errorf("segment: %s: %d bytes left", name, len(raw))
+		}
+	} else if kind == kindNull {
+		for i := range vals {
+			vals[i] = nullValue
+		}
+	}
+	sd.cols[name] = vals
+	return vals, nil
+}
+
+// dict returns the strings of a column's dictionary.
+func (sd *segData) dict(column string) ([]string, error) {
+	name := dictOf(column)
+	if d, ok := sd.dicts[name]; ok {
+		return d, nil
+	}
+	var list []string
+	if blob, ok := sd.blobs[name]; ok {
+		raw, err := inflate(blob)
+		if err != nil {
+			return nil, fmt.Errorf("segment: %s: %w", name, err)
+		}
+		n, k := binary.Uvarint(raw)
+		if k <= 0 {
+			return nil, fmt.Errorf("segment: %s: bad dictionary", name)
+		}
+		raw = raw[k:]
+		list = make([]string, 0, n)
+		for range n {
+			l, k := binary.Uvarint(raw)
+			if k <= 0 || uint64(len(raw)-k) < l {
+				return nil, fmt.Errorf("segment: %s: bad dictionary", name)
+			}
+			list = append(list, string(raw[k:k+int(l)]))
+			raw = raw[k+int(l):]
+		}
+	}
+	sd.dicts[name] = list
+	return list, nil
+}
+
+// strs returns a string column's values.
+func (sd *segData) strs(column string) ([]string, error) {
+	ids, err := sd.col(column)
+	if err != nil {
+		return nil, err
+	}
+	d, err := sd.dict(column)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		if id == nullValue {
+			continue
+		}
+		if id < 0 || id >= int64(len(d)) {
+			return nil, fmt.Errorf("segment: %s: value %d not in dictionary", column, id)
+		}
+		out[i] = d[id]
+	}
+	return out, nil
+}
+
+// rows decodes the whole segment back into visits and events.
+func (sd *segData) rows() ([]segVisit, []segEvent, error) {
+	ints := map[string][]int64{}
+	strs := map[string][]string{}
+	for name := range segColumns {
+		var err error
+		if name == "e.props" || name == "e.name" || name == "e.path" || (name[0] == 'v' && isVisitStr(name[2:])) {
+			strs[name], err = sd.strs(name)
+		} else {
+			ints[name], err = sd.col(name)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	visits := make([]segVisit, sd.visits)
+	for i := range visits {
+		v := &visits[i]
+		v.start = ints["v.start"][i]
+		v.lastSeen = v.start + ints["v.length"][i]
+		v.visitor = ints["v.visitor"][i]
+		v.pageviews = ints["v.pageviews"][i]
+		v.engaged = ints["v.engaged"][i]
+		v.human = ints["v.human"][i] == 1
+		v.importID = ints["v.import"][i]
+		for j, c := range visitStrCols {
+			v.str[j] = strs["v."+c][i]
+		}
+	}
+	props, err := sd.col("e.props")
+	if err != nil {
+		return nil, nil, err
+	}
+	events := make([]segEvent, sd.events)
+	for i := range events {
+		e := &events[i]
+		e.visit = int(ints["e.visit"][i])
+		if e.visit < 0 || e.visit >= sd.visits {
+			return nil, nil, fmt.Errorf("segment: event of visit %d of %d", e.visit, sd.visits)
+		}
+		e.ts = ints["e.ts"][i]
+		e.name, e.path = strs["e.name"][i], strs["e.path"][i]
+		if props[i] != nullValue {
+			p := strs["e.props"][i]
+			e.props = &p
+		}
+		if r := ints["e.revenue"][i]; r != nullValue {
+			f := math.Float64frombits(uint64(r))
+			e.revenue = &f
+		}
+		e.scroll, e.engaged = ptrOf(ints["e.scroll"][i]), ptrOf(ints["e.engaged"][i])
+		for j, c := range segVitals {
+			e.vitals[j] = ptrOf(ints["e."+c][i])
+		}
+	}
+	return visits, events, nil
+}
+
+func isVisitStr(c string) bool {
+	for _, s := range visitStrCols {
+		if s == c {
+			return true
+		}
+	}
+	return false
+}
+
+func ptrOf(v int64) *int64 {
+	if v == nullValue {
+		return nil
+	}
+	return &v
+}

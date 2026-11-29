@@ -136,6 +136,30 @@ CREATE TABLE IF NOT EXISTS vitals_unlinked (
 );
 CREATE INDEX IF NOT EXISTS vitals_unlinked_site_ts ON vitals_unlinked(site_id, ts);
 
+-- Days that can no longer change, one segment per site and day, stored as
+-- compressed columns (see segment.go and archive.go). first and last bound
+-- the times of its visits and events, so queries skip segments outside
+-- their range.
+CREATE TABLE IF NOT EXISTS segments (
+	id          INTEGER PRIMARY KEY,
+	site_id     INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+	day         TEXT NOT NULL,    -- the visits' local day of start, YYYY-MM-DD
+	first       INTEGER NOT NULL,
+	last        INTEGER NOT NULL,
+	visits      INTEGER NOT NULL,
+	events      INTEGER NOT NULL,
+	first_human INTEGER,          -- start of the first visit that counts
+	format      INTEGER NOT NULL,
+	created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS segments_site_first ON segments(site_id, first);
+CREATE TABLE IF NOT EXISTS segment_columns (
+	segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+	name       TEXT NOT NULL,
+	data       BLOB NOT NULL,
+	PRIMARY KEY (segment_id, name)
+);
+
 -- A goal is either a custom event name or a pageview path pattern (* = any).
 CREATE TABLE IF NOT EXISTS goals (
 	id         INTEGER PRIMARY KEY,
@@ -703,6 +727,9 @@ func (s *Store) DeleteSite(ctx context.Context, id int64) error {
 			return err
 		}
 	}
+	if err := s.deleteSegments(ctx, id); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sites WHERE id = ?`, id)
 	return err
 }
@@ -711,8 +738,9 @@ func (s *Store) DeleteSite(ctx context.Context, id int64) error {
 func (s *Store) FirstVisit(ctx context.Context, siteID int64) (time.Time, bool) {
 	var ts sql.NullInt64
 	s.rdb.QueryRowContext(ctx, `SELECT MIN(t) FROM (
-		SELECT MIN(started_at) AS t FROM sessions WHERE site_id = ? AND human = 1
-		UNION ALL SELECT MIN(ts) - 12*3600 FROM imported WHERE site_id = ? AND dim = '')`, siteID, siteID).Scan(&ts)
+		SELECT MIN(started_at) AS t FROM sessions WHERE site_id = ?1 AND human = 1
+		UNION ALL SELECT MIN(first_human) FROM segments WHERE site_id = ?1
+		UNION ALL SELECT MIN(ts) - 12*3600 FROM imported WHERE site_id = ?1 AND dim = '')`, siteID).Scan(&ts)
 	return time.Unix(ts.Int64, 0), ts.Valid
 }
 
@@ -1170,6 +1198,11 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 			if _, err := s.deleteChunks(ctx, q, site.ID, cut); err != nil {
 				return n, err
 			}
+		}
+		deleted, err = s.pruneSegments(ctx, site.ID, cut)
+		n += deleted
+		if err != nil {
+			return n, err
 		}
 	}
 	return n, nil
