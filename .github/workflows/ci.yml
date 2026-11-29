@@ -36,6 +36,14 @@ jobs:
       - name: Test (race detector)
         run: go test -race -count=1 ./...
 
+      # The release also builds for 32-bit platforms, where int is 32 bits.
+      - name: Vet and test on 32-bit
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=arm GOARM=7 go vet ./...
+          GOARCH=386 go test -count=1 ./...
+
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
