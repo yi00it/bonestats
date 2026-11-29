@@ -59,7 +59,7 @@ func (s *Store) Archive(ctx context.Context, now time.Time, loc *time.Location) 
 		for {
 			var first sql.NullInt64
 			if err := s.db.QueryRowContext(ctx, `SELECT MIN(started_at) FROM sessions WHERE `+archivable(""),
-				site.ID, math.MinInt64, cutoff.Unix()).Scan(&first); err != nil {
+				site.ID, int64(math.MinInt64), cutoff.Unix()).Scan(&first); err != nil {
 				return moved, err
 			}
 			if !first.Valid {
