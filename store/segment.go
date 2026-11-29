@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 )
 
 // A segment holds the visits and events of one site's day once they can no
@@ -274,21 +275,46 @@ func inflate(b []byte) ([]byte, error) {
 }
 
 // segData is a stored segment: its columns are unpacked when first used.
+// Queries running at the same time share it.
 type segData struct {
 	visits, events int
 	blobs          map[string][]byte
-	cols           map[string][]int64
-	dicts          map[string][]string
+
+	mu    sync.Mutex
+	cols  map[string][]int64 // as stored: for reading rows back
+	ints  map[string][]int32 // for queries: every column but times and revenue
+	times map[string][]int64 // for queries: v.start and e.ts
+	money []float64          // for queries: e.revenue, NaN = none
+	dicts map[string][]string
+	size  int64 // bytes of blobs and query columns
 }
 
 func newSegData(visits, events int, blobs map[string][]byte) *segData {
-	return &segData{visits: visits, events: events, blobs: blobs, cols: map[string][]int64{}, dicts: map[string][]string{}}
+	sd := &segData{visits: visits, events: events, blobs: blobs, cols: map[string][]int64{},
+		ints: map[string][]int32{}, times: map[string][]int64{}, dicts: map[string][]string{}}
+	for _, b := range blobs {
+		sd.size += int64(len(b))
+	}
+	return sd
+}
+
+// bytes reports how much memory the segment takes.
+func (sd *segData) bytes() int64 {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	return sd.size
 }
 
 // col returns the values of a column; NULLs of kindNull columns are
 // nullValue. A column the segment lacks reads as zeros (or NULLs), so
 // columns can be added in later formats.
 func (sd *segData) col(name string) ([]int64, error) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	return sd.colLocked(name)
+}
+
+func (sd *segData) colLocked(name string) ([]int64, error) {
 	if v, ok := sd.cols[name]; ok {
 		return v, nil
 	}
@@ -344,8 +370,104 @@ func (sd *segData) col(name string) ([]int64, error) {
 	return vals, nil
 }
 
+// null32 is a NULL in a query column.
+const null32 = math.MinInt32
+
+// int32s returns a column for queries: NULL is null32. The values are
+// unpacked once and kept; those of the rows are not.
+func (sd *segData) int32s(name string) ([]int32, error) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if v, ok := sd.ints[name]; ok {
+		return v, nil
+	}
+	if name == "v.start" || name == "e.ts" || name == "e.revenue" {
+		return nil, fmt.Errorf("segment: %s is not a 32-bit column", name)
+	}
+	wide, err := sd.colLocked(name)
+	if err != nil {
+		return nil, err
+	}
+	delete(sd.cols, name)
+	out := make([]int32, len(wide))
+	for i, v := range wide {
+		switch {
+		case v == nullValue:
+			out[i] = null32
+		case v <= null32 || v > math.MaxInt32:
+			return nil, fmt.Errorf("segment: %s: value %d out of range", name, v)
+		default:
+			out[i] = int32(v)
+		}
+	}
+	sd.ints[name] = out
+	sd.size += 4 * int64(len(out))
+	return out, nil
+}
+
+// timesOf returns v.start or e.ts for queries.
+func (sd *segData) timesOf(name string) ([]int64, error) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if v, ok := sd.times[name]; ok {
+		return v, nil
+	}
+	v, err := sd.colLocked(name)
+	if err != nil {
+		return nil, err
+	}
+	delete(sd.cols, name)
+	sd.times[name] = v
+	sd.size += 8 * int64(len(v))
+	return v, nil
+}
+
+// revenue returns e.revenue for queries.
+func (sd *segData) revenue() ([]float64, error) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if sd.money != nil || sd.events == 0 {
+		return sd.money, nil
+	}
+	v, err := sd.colLocked("e.revenue")
+	if err != nil {
+		return nil, err
+	}
+	delete(sd.cols, "e.revenue")
+	sd.money = make([]float64, len(v))
+	for i, r := range v {
+		sd.money[i] = math.NaN()
+		if r != nullValue {
+			sd.money[i] = math.Float64frombits(uint64(r))
+		}
+	}
+	sd.size += 8 * int64(len(v))
+	return sd.money, nil
+}
+
+// fitsQueries checks that every query column unpacks.
+func (sd *segData) fitsQueries() error {
+	for name := range segColumns {
+		var err error
+		switch name {
+		case "v.start", "e.ts":
+			_, err = sd.timesOf(name)
+		case "e.revenue":
+			_, err = sd.revenue()
+		default:
+			_, err = sd.int32s(name)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // dict returns the strings of a column's dictionary.
 func (sd *segData) dict(column string) ([]string, error) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
 	name := dictOf(column)
 	if d, ok := sd.dicts[name]; ok {
 		return d, nil
@@ -372,6 +494,9 @@ func (sd *segData) dict(column string) ([]string, error) {
 		}
 	}
 	sd.dicts[name] = list
+	for _, s := range list {
+		sd.size += int64(len(s)) + 16
+	}
 	return list, nil
 }
 

@@ -110,6 +110,7 @@ Add-ons are opt-in via the script name: `bs.outbound.js` tracks clicks to other 
 | `BONESTATS_GEOIP` / `-geoip` | (off) | Path to a country `.mmdb` (DB-IP Lite or MaxMind) |
 | `BONESTATS_RETENTION_DAYS` / `-retention` | `365` | Delete data older than N days (`0` = keep forever) |
 | `BONESTATS_TZ` / `-tz` | `Local` | Timezone for dashboard days, e.g. `Europe/Berlin` |
+| `BONESTATS_CACHE_MB` / `-cache` | `256` | Memory for archived days the dashboard has read recently (see [Storage](#storage)). Raise it if dashboards of a busy site over long ranges are slow. |
 | `BONESTATS_PROXY_HEADER` / `-proxy-header` | (off) | Behind a reverse proxy: the header it sets to the client's IP, e.g. `X-Forwarded-For` (the last entry is used, the one the proxy appended) or `X-Real-IP`. Only that header is read. See [Production deployment](#production-deployment). |
 | `BONESTATS_TRUST_PROXY` / `-trust-proxy` | `false` | Deprecated, same as `BONESTATS_PROXY_HEADER=X-Forwarded-For`. |
 | `BONESTATS_ALLOW_HTTP` / `-allow-http` | `false` | Allow logging in over plain HTTP from hosts other than `localhost`. Only for a trusted private network: the password and login cookie are sent unencrypted. |
@@ -153,6 +154,12 @@ Per pageview: path (no query string, percent-decoded so `/yaz%C4%B1l%C4%B1m` rea
 Per custom event: name, up to 10 short properties, and an optional revenue amount.
 Per page load: Core Web Vitals (LCP, INP, CLS, FCP, TTFB). A visit ends after 30 minutes without a beacon. Visit duration is the time the visit's pages were actually visible, so a tab left in the background doesn't add to it; a bounce is a visit with one pageview.
 
+## Storage
+
+Everything lives in the one SQLite file. Today's visits are rows, as they can still change. Half an hour after midnight (in `BONESTATS_TZ`) the day before is moved into a segment: its visits and events column by column, each column compressed, with strings stored once per day. That takes about 40 bytes per visit instead of about 600, and the dashboard reads only the columns it needs, so a month of a busy site loads in a fraction of a second. Each day is moved in one transaction and checked against its rows before they are deleted.
+
+The first start after upgrading to 0.9 moves every past day, which takes about a minute per million visits; the dashboard works meanwhile. The file is then compacted once, which needs free disk space for a copy of what is left.
+
 ## Privacy design
 
 - **No cookies or storage** on visitors' devices, and no fingerprinting.
@@ -160,6 +167,7 @@ Per page load: Core Web Vitals (LCP, INP, CLS, FCP, TTFB). A visit ends after 30
 - Visitor hash = `sha256(daily_salt + domain + IP + User-Agent)`; of an IPv6 address only the /64 network is used, since devices keep changing the rest. The salt is random and **deleted from the database within minutes after midnight** (in `BONESTATS_TZ`), overwritten on disk, so hashes can't be reversed or linked across days. The running server keeps it in memory for another 30 minutes, only so that a visit in progress at midnight isn't counted as a second visitor; a restart drops it. As a result, someone who returns on another day counts as a new visitor. While a day's salt exists, someone holding the database could try to brute-force that day's hashes back to IP addresses, which is why the file is private.
 - **Global Privacy Control and Do Not Track are honored** in the script and again on the server, unless you set `BONESTATS_IGNORE_PRIVACY_SIGNALS=true`. Since nothing is stored on the device, no IP or lasting ID is kept and no data is sold or shared, you may decide that anonymous counting doesn't need these signals; Plausible and Fathom don't skip such visitors either. If you do, say so in your privacy policy.
 - Bots and automated browsers are filtered out. Known bot user agents are dropped on arrival. Bots that pose as a normal browser usually load a page and are gone before the browser reports any time on it, so a visit only shows on the dashboard once one of its pages has been visible for at least a second. The rest are kept in the database but never counted. A side effect: real visitors who leave within a second aren't counted either, and someone who is still reading appears in the live count only after their first interaction or when they leave the page, and drops out of it after five minutes without scrolling, clicking or typing.
+- **Past days keep no visitor hash.** When a day is moved into a segment (see [Storage](#storage)), each hash becomes a number counting the day's visitors, so not even that day's salt could link it to an IP address.
 - Old data is deleted automatically (see retention).
 
 This is the same approach as Plausible and Fathom, which commonly run without a consent banner under GDPR/ePrivacy. It isn't legal advice: mention the analytics in your privacy policy, and check with a lawyer for your situation. Host the server in the EU to avoid transfer questions.
@@ -184,8 +192,8 @@ Beacon fields: `d` domain, `n` name, `p` path, `w` viewport width, `t` touch poi
 ## Layout
 
 ```
-main.go                    config, startup, retention and report jobs
-store                      SQLite schema and migrations, writes, filters, dashboard queries, channels
+main.go                    config, startup, retention, archive and report jobs
+store                      SQLite schema and migrations, writes, filters, dashboard queries, channels, day segments
 collect                    /api/event: validation, hashing, UA parsing, GeoIP
 importer                   imports from Plausible and Umami
 report                     email reports: content, schedule, SMTP

@@ -208,6 +208,9 @@ func insertSegment(ctx context.Context, tx *sql.Tx, siteID int64, day string, vi
 	if err := sameRows(visits, events, gotV, gotE); err != nil {
 		return fmt.Errorf("reading back: %w", err)
 	}
+	if err := sd.fitsQueries(); err != nil {
+		return err
+	}
 
 	first, last := visits[0].start, int64(math.MinInt64)
 	var firstHuman sql.NullInt64
@@ -425,4 +428,21 @@ func (s *Store) pruneSegments(ctx context.Context, siteID, cut int64) (int64, er
 		func(v segVisit) bool { return v.start >= cut || v.lastSeen >= cut },
 		func(e segEvent) bool { return e.ts >= cut })
 	return whole + events, err
+}
+
+// Compact gives free pages back to the file system when at least half of
+// the file and 8 MB are free, as after the first archive of an upgraded
+// database. Otherwise SQLite reuses them. It reports whether it compacted.
+func (s *Store) Compact(ctx context.Context) (bool, error) {
+	var pages, free, size int64
+	for q, v := range map[string]*int64{`PRAGMA page_count`: &pages, `PRAGMA freelist_count`: &free, `PRAGMA page_size`: &size} {
+		if err := s.db.QueryRowContext(ctx, q).Scan(v); err != nil {
+			return false, err
+		}
+	}
+	if free*2 < pages || free*size < 8<<20 {
+		return false, nil
+	}
+	_, err := s.db.ExecContext(ctx, `VACUUM`)
+	return err == nil, err
 }

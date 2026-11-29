@@ -39,9 +39,10 @@ const schemaVersion = 9
 // never waits for a connection that slow dashboard queries hold, so they
 // can't hold up incoming beacons.
 type Store struct {
-	db  *sql.DB
-	rdb *sql.DB
-	cdb *sql.DB
+	db    *sql.DB
+	rdb   *sql.DB
+	cdb   *sql.DB
+	cache *segCache // segments recently read by queries
 }
 
 // readers is the size of the dashboard's read-only pool, collectReaders
@@ -291,7 +292,7 @@ func Open(path string) (*Store, error) {
 	// SQLite allows a single writer; one connection avoids SQLITE_BUSY churn
 	// and is plenty for this workload.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, cache: newSegCache(SegmentCacheSize)}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
