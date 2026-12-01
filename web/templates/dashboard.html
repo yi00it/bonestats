@@ -24,12 +24,15 @@
         <span class="live" title="Live: visitors active in the last few minutes"><i></i><b data-tween="live">{{.Current}}</b><span>online</span></span>
       </div>
       <div class="controls">
-        <label class="select">
-          <span>Range</span>
-          <select name="range" aria-label="Date range" data-autosubmit>
-            {{range .Ranges}}<option value="{{.Key}}" {{if eq .Key $.Range}}selected{{end}}>{{.Label}}</option>{{end}}
-          </select>
-        </label>
+        <div class="seg">
+          {{range .QuickRanges}}<a href="{{.Link}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>{{end}}
+          <label class="select">
+            <select name="range" aria-label="Date range" data-autosubmit>
+              {{if .RangeQuick}}<option value="" selected disabled hidden>More</option>{{end}}
+              {{range .Ranges}}<option value="{{.Key}}" {{if and (eq .Key $.Range) (not $.RangeQuick)}}selected{{end}}>{{.Label}}</option>{{end}}
+            </select>
+          </label>
+        </div>
         <span class="custom" {{if ne .Range "custom"}}data-custom-hidden{{end}}>
           <input type="date" name="from" value="{{.From}}" aria-label="From">
           <span>→</span>
@@ -37,11 +40,11 @@
           <button type="submit">Apply</button>
         </span>
         <label class="select">
-          <span>Compare</span>
+          <span>vs</span>
           <select name="compare" aria-label="Compare" data-autosubmit>
             <option value="" {{if eq .Compare ""}}selected{{end}}>Previous period</option>
             <option value="year" {{if eq .Compare "year"}}selected{{end}}>Previous year</option>
-            <option value="off" {{if eq .Compare "off"}}selected{{end}}>Off</option>
+            <option value="off" {{if eq .Compare "off"}}selected{{end}}>Nothing</option>
           </select>
         </label>
         <span class="sep" aria-hidden="true"></span>
@@ -65,11 +68,30 @@
           {{if not .Chips}}<span class="hint">or click any row</span>{{end}}
           {{if .ImportedLeftOut}}<span class="hint" title="Imported Plausible data holds daily totals, which can't be filtered">Imported totals are left out while filtering</span>{{end}}
         </div>
+        <nav class="jump" aria-label="Sections">
+          <a href="#pages">Pages</a><a href="#sources">Sources</a><a href="#locations">Locations</a><a href="#devices">Devices</a>
+          {{if or .Goals .Events}}<a href="#conversions">Conversions</a>{{end}}
+          {{if .Funnel}}<a href="#funnel">Funnel</a>{{end}}
+          <a href="#performance">Performance</a>
+        </nav>
       </div>
     </form>
     <form id="filter-form" method="get" action="{{.Nav.Base}}">
       {{range .Nav.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
     </form>
+  </section>
+
+  <section class="brief">
+    {{with .Headline}}
+    <p class="headline"><b>{{.Count}}</b> {{.Noun}} {{.Period}}{{if .Change}}, <span class="{{.Trend}}">{{.Change}}</span>{{end}}.</p>
+    {{if .Facts}}<p class="facts">{{range $i, $f := .Facts}}{{if $i}} · {{end}}{{$f}}{{end}}</p>{{end}}
+    {{end}}
+    {{if .Insights}}
+    <h2>What stands out</h2>
+    <ul class="insights">
+      {{range .Insights}}<li><span class="tag">{{.Tag}}</span><p>{{.Text}}</p><a href="{{.Link}}">{{.Action}}</a></li>{{end}}
+    </ul>
+    {{end}}
   </section>
 
   <section class="card overview">
@@ -78,8 +100,7 @@
       <a class="kpi{{if .Active}} active{{end}}" href="{{.Link}}" data-key="{{.Key}}" title="Chart {{.Label}}">
         <span class="kpi-label">{{.Label}}</span>
         <b data-tween="{{.Key}}">{{.Value}}</b>
-        {{if .Change}}<small class="trend {{.Trend}}">{{.Change}}</small>{{else}}<small class="trend">&nbsp;</small>{{end}}
-        <span class="spark" data-spark="{{.Key}}"></span>
+        {{if .Change}}<small class="trend {{.Trend}}">{{.Change}} <span class="was">was {{.Was}}</span></small>{{else}}<small class="trend">&nbsp;</small>{{end}}
       </a>
       {{end}}
     </div>
@@ -88,17 +109,17 @@
       <div class="chart-legend">
         {{range .KPIs}}{{if .Active}}<span class="key cur">{{.Label}}</span>{{end}}{{end}}
         {{if eq .Compare ""}}<span class="key prev">Previous period</span>{{else if eq .Compare "year"}}<span class="key prev">Previous year</span>{{end}}
+        <span class="key scale" data-dot-scale></span>
       </div>
     </div>
     <div id="chart" aria-label="Chart over time"></div>
     <script type="application/json" id="chart-data">{{.Chart}}</script>
-    <script type="application/json" id="spark-data">{{.Spark}}</script>
   </section>
 
   <div class="grid">
-    <section class="card">{{template "tabs" .Pages}}</section>
-    <section class="card">{{template "tabs" .Sources}}</section>
-    <section class="card wide geo-card">
+    <section class="card" id="pages">{{template "tabs" .Pages}}</section>
+    <section class="card" id="sources">{{template "tabs" .Sources}}</section>
+    <section class="card wide geo-card" id="locations">
       <div class="geo">
         <div class="map-wrap">
           <div id="map" aria-label="Visitors by country"></div>
@@ -110,12 +131,12 @@
         </div>
       </div>
     </section>
-    <section class="card">{{template "tabs" .Tech}}</section>
+    <section class="card" id="devices">{{template "tabs" .Tech}}</section>
     <section class="card">{{template "tabs" .Campaigns}}</section>
 
     {{$conv := or .Goals .Events}}
     {{if $conv}}
-    <section class="card{{if not .PropTabs}} wide{{end}}">
+    <section class="card{{if not .PropTabs}} wide{{end}}" id="conversions">
       <div class="tabs">
         <input type="radio" name="goals" id="goals-0" checked><input type="radio" name="goals" id="goals-1">
         <div class="card-head">
@@ -125,13 +146,12 @@
         <div class="panel">
           {{if .Goals}}
           <table class="bars">
-            <thead><tr><th>Goal</th><th class="meter" aria-hidden="true"></th><th class="n" title="Unique conversions">Uniques</th><th class="n opt">Total</th><th class="n" title="Conversion rate">CR</th>
+            <thead><tr><th>Goal</th><th class="n" title="Unique conversions">Uniques</th><th class="n opt">Total</th><th class="n" title="Conversion rate">CR</th>
               {{if .HasRevenue}}<th class="n">Revenue</th>{{end}}</tr></thead>
             <tbody>
             {{range .Goals}}
             <tr style="--w: {{printf "%.1f" .Percent}}%">
               <td class="label"><a href="{{.Link}}" title="Filter by {{.Goal.Name}}">{{.Goal.Name}}</a></td>
-              <td class="meter" aria-hidden="true"><i></i></td>
               <td class="n">{{num .Visitors}}</td><td class="n opt">{{num .Count}}</td><td class="n strong">{{pct1 .CR}}</td>
               {{if $.HasRevenue}}<td class="n">{{if .Goal.Currency}}<span title="Average {{money .AvgRevenue .Goal.Currency}}">{{money .Revenue .Goal.Currency}}</span>{{else}}–{{end}}</td>{{end}}
             </tr>
@@ -143,8 +163,8 @@
         <div class="panel">
           {{if .Events}}
           <table class="bars">
-            <thead><tr><th>Event</th><th class="meter" aria-hidden="true"></th><th class="n">Visitors</th><th class="n">Count</th></tr></thead>
-            <tbody>{{range .Events}}<tr style="--w: {{printf "%.1f" .Percent}}%"><td class="label"><a href="{{.Link}}" title="Filter by {{.Label}}">{{.Label}}</a></td><td class="meter" aria-hidden="true"><i></i></td><td class="n">{{num .Visitors}}</td><td class="n">{{num .Count}}</td></tr>{{end}}</tbody>
+            <thead><tr><th>Event</th><th class="n">Visitors</th><th class="n">Count</th></tr></thead>
+            <tbody>{{range .Events}}<tr style="--w: {{printf "%.1f" .Percent}}%"><td class="label"><a href="{{.Link}}" title="Filter by {{.Label}}">{{.Label}}</a></td><td class="n">{{num .Visitors}}</td><td class="n">{{num .Count}}</td></tr>{{end}}</tbody>
           </table>
           {{else}}<p class="empty">No custom events. Call <code>bonestats("signup")</code> on your site to record one.</p>{{end}}
         </div>
@@ -159,11 +179,11 @@
         <div class="tablist">{{range .PropTabs}}<a href="{{.Link}}" {{if .Active}}class="active"{{end}}>{{.Key}}</a>{{end}}</div>
       </div>
       <table class="bars">
-        <thead><tr><th>{{.PropKey}}</th><th class="meter" aria-hidden="true"></th><th class="n">Visitors</th><th class="n">Events</th>{{if .Currency}}<th class="n">Revenue</th>{{end}}</tr></thead>
+        <thead><tr><th>{{.PropKey}}</th><th class="n">Visitors</th><th class="n">Events</th>{{if .Currency}}<th class="n">Revenue</th>{{end}}</tr></thead>
         <tbody>
         {{range .PropRows}}
         <tr style="--w: {{printf "%.1f" .Percent}}%">
-          <td class="label"><a href="{{.Link}}" title="Filter by {{.Label}}">{{.Label}}</a></td><td class="meter" aria-hidden="true"><i></i></td><td class="n">{{num .Visitors}}</td><td class="n">{{num .Count}}</td>
+          <td class="label"><a href="{{.Link}}" title="Filter by {{.Label}}">{{.Label}}</a></td><td class="n">{{num .Visitors}}</td><td class="n">{{num .Count}}</td>
           {{if $.Currency}}<td class="n">{{with .Revenue}}{{money (deref .) $.Currency}}{{end}}</td>{{end}}
         </tr>
         {{end}}
@@ -173,9 +193,9 @@
     {{end}}
 
     {{if .Funnel}}
-    <section class="card wide">
+    <section class="card wide" id="funnel">
       <div class="card-head">
-        <h2>Funnel</h2>
+        <div class="card-title"><h2>Funnel</h2>{{with .FunnelRate}}<span class="sub">{{$.Funnel.Name}} · {{.}}</span>{{end}}</div>
         {{if gt (len .FunnelTabs) 1}}<div class="tablist">{{range .FunnelTabs}}<a href="{{.Link}}" {{if .Active}}class="active"{{end}}>{{.Name}}</a>{{end}}</div>{{end}}
       </div>
       <ol class="funnel">
@@ -184,7 +204,7 @@
           <div class="column" aria-hidden="true"><i></i></div>
           <b>{{num $st.Visitors}}</b>
           <span class="name">{{$st.Name}}</span>
-          <small><span class="pct">{{pct1 $st.Percent}}</span>{{if $i}} <span class="drop">−{{pct1 $st.DropOff}}</span>{{end}}</small>
+          <small><span class="pct">{{pct1 $st.Percent}} of start</span>{{if $i}} <span class="drop">−{{pct1 $st.DropOff}} drop</span>{{end}}</small>
         </li>
         {{end}}
       </ol>
@@ -192,10 +212,9 @@
     {{end}}
   </div>
 
-  <section class="card">
+  <section class="card" id="performance">
     <div class="card-head">
-      <h2>Web performance</h2>
-      <span class="sub">p75 · real visitors</span>
+      <div class="card-title"><h2>Web performance</h2><span class="sub">p75 of real visitors{{with .VitalsNote}} · {{.}}{{end}}</span></div>
     </div>
     <div class="vitals">
       {{range .VitalInfo}}
@@ -205,7 +224,7 @@
         <div class="vital-top"><span>{{.Name}}</span>{{if $r}}<em>{{if eq $r "good"}}Good{{else if eq $r "ni"}}Fair{{else}}Poor{{end}}</em>{{end}}</div>
         <b>{{if $st.Samples}}{{vital .Key $st.P75}}{{else}}–{{end}}</b>
         <div class="gauge"{{if $st.Samples}} style="--pos: {{printf "%.1f" (vitalPos .Key $st.P75)}}%"{{end}}></div>
-        <small>{{num $st.Samples}} samples</small>
+        <small><span>good under {{vital .Key .Good}}</span><span>{{num $st.Samples}} samples</span></small>
       </div>
       {{end}}
     </div>

@@ -1,6 +1,5 @@
-// Dashboard behaviour: the LED chart, sparklines, map, motion and small form
-// helpers. Everything except the chart, sparklines and map also works
-// without JavaScript.
+// Dashboard behaviour: the LED chart, map, motion and small form helpers.
+// Everything except the chart and map also works without JavaScript.
 var css = getComputedStyle(document.documentElement);
 var cssVar = function (n) { return css.getPropertyValue(n).trim(); };
 var calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -54,7 +53,7 @@ function formatValue(kind, v) {
     case "duration":
       v = Math.round(v);
       return v < 60 ? v + "s" : Math.floor(v / 60) + "m " + String(v % 60).padStart(2, "0") + "s";
-    default: return v >= 1e4 ? (v / 1e3).toFixed(1) + "k" : String(Math.round(v));
+    default: return v >= 1e4 ? (v / 1e3).toFixed(1) + "k" : Math.round(v).toLocaleString("en-US");
   }
 }
 
@@ -89,6 +88,10 @@ function chart() {
   var all = cur.concat(prev || []);
   var max = cfg.kind === "percent" ? 100 : niceMax(Math.max.apply(null, all.concat(cfg.kind === "decimal" ? 1 : 4)) * 1.08);
 
+  var peak = 0;
+  cur.forEach(function (v, i) { if (v > cur[peak]) peak = i; });
+  var scale = document.querySelector("[data-dot-scale]");
+
   var canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
   var tip = document.createElement("div");
   tip.className = "tip";
@@ -100,11 +103,12 @@ function chart() {
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var pw = w - L - R, ph = h - T - B, cw = pw / Math.max(n, 1);
-    // Dot pitch follows the column width, within limits; wide columns hold
-    // several dots side by side.
-    var pitch = Math.max(4, Math.min(11, cw)), across = Math.max(1, Math.floor(cw / pitch - 0.25));
+    // Small dots, so that ordinary days stay readable next to a spike.
+    // A column holds several side by side and leaves a gap to the next.
+    var pitch = Math.max(4, Math.min(7, cw)), across = Math.max(1, Math.floor(cw * 0.62 / pitch));
     var rows = Math.max(4, Math.floor(ph / pitch));
     geo = { w: w, h: h, pw: pw, ph: ph, cw: cw, pitch: pitch, across: across, rows: rows, r: pitch * 0.34, y0: T + ph - (ph - rows * pitch) / 2 - pitch / 2 };
+    if (scale) scale.textContent = cfg.kind === "number" && max / rows >= 1 ? "1 dot = " + formatValue("number", max / rows) : "";
   }
   function level(v) { return v == null ? 0 : Math.round(Math.min(1, v / max) * geo.rows); }
   function dot(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fillStyle = fill; ctx.fill(); }
@@ -133,6 +137,15 @@ function chart() {
         ctx.beginPath(); ctx.moveTo(cx - half, py); ctx.lineTo(cx + half, py);
         ctx.lineWidth = 2; ctx.lineCap = "round"; ctx.strokeStyle = col.ring; ctx.stroke();
       }
+    }
+    // The highest column carries its value.
+    if (t >= 1 && n > 1 && cur[peak] > 0 && hover < 0) {
+      var px = L + g.cw * peak + g.cw / 2, top = g.y0 - level(cur[peak]) * g.pitch;
+      ctx.font = "600 11px " + cssVar("--mono"); ctx.fillStyle = col.lit; ctx.textBaseline = "middle";
+      var text = formatValue(cfg.kind, cur[peak]), side = g.cw * 0.31 + 10;
+      if (top > 22) { ctx.textAlign = "center"; ctx.fillText(text, Math.min(Math.max(px, L + 20), g.w - 24), top - 6); }
+      else if (px + side + ctx.measureText(text).width < g.w) { ctx.textAlign = "left"; ctx.fillText(text, px + side, T + 10); }
+      else { ctx.textAlign = "right"; ctx.fillText(text, px - side, T + 10); }
     }
     // Axis labels: three levels on the left, a handful of dates below.
     ctx.font = font; ctx.fillStyle = col.muted; ctx.textAlign = "right"; ctx.textBaseline = "middle";
@@ -188,40 +201,6 @@ function chart() {
   var ro = new ResizeObserver(function () { layout(); if (start == null) draw(performance.now()); });
   ro.observe(el);
   return function () { ro.disconnect(); cancelAnimationFrame(raf); el.replaceChildren(); };
-}
-
-// Sparklines under each readout: small LED columns, at most 28 of them.
-function sparks(root) {
-  var raw = root.querySelector("#spark-data");
-  if (!raw) return;
-  var data = JSON.parse(raw.textContent), ns = "http://www.w3.org/2000/svg", rows = 5, p = 4.4;
-  root.querySelectorAll("[data-spark]").forEach(function (el) {
-    var v = data[el.dataset.spark] || [];
-    if (v.length < 2) return;
-    var k = Math.min(28, v.length), cols = [];
-    for (var c = 0; c < k; c++) {
-      var a = Math.floor(c * v.length / k), b = Math.max(a + 1, Math.floor((c + 1) * v.length / k)), s = 0;
-      for (var j = a; j < b; j++) s += v[j];
-      cols.push(s / (b - a));
-    }
-    var max = Math.max.apply(null, cols.concat(1e-9));
-    var svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 " + (k * p) + " " + (rows * p));
-    svg.setAttribute("width", k * p * 22 / (rows * p));
-    svg.setAttribute("aria-hidden", "true");
-    cols.forEach(function (val, ci) {
-      var lit = val > 0 ? Math.max(1, Math.round(val / max * rows)) : 0;
-      for (var r = 0; r < rows; r++) {
-        var d = document.createElementNS(ns, "circle");
-        d.setAttribute("cx", ci * p + p / 2);
-        d.setAttribute("cy", (rows - r) * p - p / 2);
-        d.setAttribute("r", 1.35);
-        if (r < lit) d.setAttribute("class", "on");
-        svg.appendChild(d);
-      }
-    });
-    el.replaceChildren(svg);
-  });
 }
 
 // Departure-board numbers: digits flicker through random values and lock
@@ -334,7 +313,6 @@ document.addEventListener("change", function (e) {
 });
 
 countryNames(document);
-sparks(document);
 document.querySelectorAll("[data-tween]").forEach(function (el) { scramble(el, el.textContent); });
 var stopMap = map(), stopChart;
 // The chart draws text on a canvas: wait for the fonts.
@@ -394,7 +372,6 @@ document.addEventListener("bs-theme", function () {
         checked.forEach(function (id) { var r = document.getElementById(id); if (r) r.checked = true; });
         countryNames(main);
         bindForms(main);
-        sparks(main);
         main.querySelectorAll("[data-tween]").forEach(function (el) {
           var old = before[el.dataset.tween];
           if (old == null || old === el.textContent) return;

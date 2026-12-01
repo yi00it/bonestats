@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -186,7 +187,8 @@ func previous(mode string, from, to time.Time) (time.Time, time.Time, string, bo
 type card struct {
 	Title, Dim, Head string // Head names the count column
 	Rows             []store.Row
-	Pages            bool // show time on page and scroll depth
+	Total            int64 // all visitors in the period, for each row's share
+	Pages            bool  // show time on page and scroll depth
 	HasCR            bool
 }
 
@@ -198,6 +200,7 @@ type tabs struct {
 type kpi struct {
 	Key, Label, Value string
 	Change, Trend     string // Trend: "good", "bad" or ""
+	Was               string // the comparison period's value
 	Link              string
 	Active            bool
 }
@@ -392,12 +395,14 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 	if !contains(store.Metrics, metric) {
 		metric = "visitors"
 	}
+	d.total = int64(summary.Metric("visitors"))
 	var kpis []kpi
 	for _, m := range metricInfo {
 		k := kpi{Key: m.Key, Label: m.Label, Value: formatMetric(m.Kind, summary.Metric(m.Key)),
 			Link: n.Set("metric", m.Key), Active: m.Key == metric}
 		if comparing {
 			k.Change, k.Trend = change(m.Key, summary.Metric(m.Key), prevSummary.Metric(m.Key))
+			k.Was = formatMetric(m.Kind, prevSummary.Metric(m.Key))
 		}
 		kpis = append(kpis, k)
 	}
@@ -417,11 +422,6 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		chart["prev"], chart["prevLabel"] = prev, prevLabel
 	}
 	chartJSON, _ := json.Marshal(chart)
-	spark := map[string][]float64{}
-	for _, m := range metricInfo {
-		spark[m.Key] = series.Values[m.Key]
-	}
-	sparkJSON, _ := json.Marshal(spark)
 
 	// Breakdowns.
 	pages := tabs{"pages", "Pages", []card{
@@ -496,6 +496,28 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		return
 	}
 
+	var insights []insight
+	for _, in := range []*insight{spikeInsight(series, iv, s.Location, n), funnelInsight(funnel, funnelSteps), slowPagesInsight(vitalPages)} {
+		if in != nil {
+			insights = append(insights, *in)
+		}
+	}
+	var quick []quickRange
+	rangeQuick := false
+	for _, r := range [][2]string{{"today", "Today"}, {"7d", "7D"}, {"30d", "30D"}, {"12mo", "12M"}} {
+		active := qs.Get("range") == r[0]
+		rangeQuick = rangeQuick || active
+		quick = append(quick, quickRange{r[1], n.with(func(v url.Values) {
+			v.Set("range", r[0])
+			v.Del("from")
+			v.Del("to")
+		}), active})
+	}
+	funnelRate := ""
+	if len(funnelSteps) > 1 && funnelSteps[0].Visitors > 0 {
+		funnelRate = strconv.FormatFloat(funnelSteps[len(funnelSteps)-1].Percent, 'f', 1, 64) + "% complete it"
+	}
+
 	goalFilter, hasGoalFilter := q.GoalFilter()
 	currency := ""
 	if hasGoalFilter {
@@ -520,9 +542,14 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		"Chips":           chips,
 		"Dimensions":      store.Dimensions,
 		"KPIs":            kpis,
+		"Headline":        newHeadline(qs.Get("range"), label, compare, comparing, summary, prevSummary),
+		"Insights":        insights,
+		"QuickRanges":     quick,
+		"RangeQuick":      rangeQuick,
+		"FunnelRate":      funnelRate,
+		"VitalsNote":      vitalsNote(vitals),
 		"Current":         current,
 		"Chart":           template.JS(chartJSON), // json.Marshal escapes <, > and &
-		"Spark":           template.JS(sparkJSON),
 		"Map":             template.JS(mapJSON),
 		"Pages":           pages,
 		"Sources":         sources,
@@ -557,6 +584,7 @@ type dashData struct {
 	st     *store.Store
 	q      store.Query
 	n      nav
+	total  int64                                  // all visitors in the period
 	rowsOf map[string]func() ([]store.Row, error) // the cards' rows, started early
 	err    error
 }
@@ -618,7 +646,7 @@ func (d *dashData) card(title, dim, head string, limit int) card {
 	if rows == nil {
 		rows = func() ([]store.Row, error) { return d.st.Breakdown(d.ctx, d.q, dim, limit) }
 	}
-	c := card{Title: title, Dim: dim, Head: head, Rows: d.rows(rows())}
+	c := card{Title: title, Dim: dim, Head: head, Rows: d.rows(rows()), Total: d.total}
 	for i := range c.Rows {
 		c.Rows[i].Link = d.n.AddFilter(dim, c.Rows[i].Label)
 		c.HasCR = c.HasCR || c.Rows[i].CR != nil
@@ -757,4 +785,167 @@ func metaFor(key string) vitalMeta {
 		}
 	}
 	return vitalMeta{}
+}
+
+// ---- the brief: a headline sentence and what stands out ----
+
+type quickRange struct {
+	Label, Link string
+	Active      bool
+}
+
+// headline says the period's result in one sentence, above the numbers.
+type headline struct {
+	Count, Noun, Period string
+	Change, Trend       string   // e.g. "37% more than the previous period"; Trend: "good", "bad" or ""
+	Facts               []string // the other metrics, as a line below
+}
+
+var periodPhrases = map[string]string{
+	"today": "today", "yesterday": "yesterday", "7d": "in the last 7 days", "28d": "in the last 28 days",
+	"30d": "in the last 30 days", "91d": "in the last 91 days", "month": "this month", "lastmonth": "last month",
+	"year": "this year", "12mo": "in the last 12 months", "all": "since the first visit",
+}
+
+func newHeadline(rangeKey, label, compare string, comparing bool, cur, prev store.Summary) headline {
+	visitors := int64(cur.Metric("visitors"))
+	h := headline{Count: formatNum(visitors), Noun: "visitors", Period: periodPhrases[rangeKey]}
+	if visitors == 1 {
+		h.Noun = "visitor"
+	}
+	switch {
+	case label == "Today": // also what an invalid range falls back to
+		h.Period = "today"
+	case rangeKey == "custom":
+		from, to, _ := strings.Cut(label, " – ")
+		h.Period = "from " + from + " to " + to
+	}
+	if comparing {
+		than := "the previous period"
+		if compare == "year" {
+			than = "the same period last year"
+		}
+		p := prev.Metric("visitors")
+		switch diff := math.Round((float64(visitors) - p) / math.Max(p, 1) * 100); {
+		case p == 0 && visitors == 0:
+		case p == 0:
+			h.Change, h.Trend = "up from none in "+than, "good"
+		case diff > 0:
+			h.Change, h.Trend = fmt.Sprintf("%.0f%% more than %s", diff, than), "good"
+		case diff < 0:
+			h.Change, h.Trend = fmt.Sprintf("%.0f%% fewer than %s", -diff, than), "bad"
+		default:
+			h.Change = "about the same as " + than
+		}
+	}
+	if cur.Metric("visits") > 0 {
+		h.Facts = []string{
+			formatNum(int64(cur.Metric("pageviews"))) + " pageviews",
+			formatMetric("decimal", cur.Metric("views_per_visit")) + " views per visit",
+			formatMetric("percent", cur.Metric("bounce_rate")) + " bounce rate",
+			formatMetric("duration", cur.Metric("visit_duration")) + " average visit",
+		}
+	}
+	return h
+}
+
+// insight is one line of "What stands out": something in the period's data
+// that is worth a look, with a link to where it shows.
+type insight struct {
+	Tag, Text, Link, Action string
+}
+
+// spikeInsight finds a day with far more visitors than a typical one.
+func spikeInsight(series store.Series, iv store.Interval, loc *time.Location, n nav) *insight {
+	vals := series.Values["visitors"]
+	if iv != store.Day || len(vals) < 7 || len(vals) != len(series.Times) {
+		return nil
+	}
+	sorted := append([]float64{}, vals...)
+	sort.Float64s(sorted)
+	median := math.Max(sorted[len(sorted)/2], 1)
+	peak := 0
+	for i, v := range vals {
+		if v > vals[peak] {
+			peak = i
+		}
+	}
+	if vals[peak] < 10 || vals[peak] < 2.5*median {
+		return nil
+	}
+	day := time.Unix(series.Times[peak], 0).In(loc)
+	times := strconv.FormatFloat(vals[peak]/median, 'f', 1, 64)
+	return &insight{
+		Tag:  "Spike",
+		Text: fmt.Sprintf("%s had %s visitors, %s× a typical day.", day.Format("Jan 2"), formatNum(int64(vals[peak])), strings.TrimSuffix(times, ".0")),
+		Link: n.with(func(v url.Values) {
+			v.Set("range", "custom")
+			v.Set("from", day.Format(dateLayout))
+			v.Set("to", day.Format(dateLayout))
+		}),
+		Action: "View that day",
+	}
+}
+
+// funnelInsight points at the step of the funnel that loses the most visitors.
+func funnelInsight(f *store.Funnel, steps []store.FunnelStep) *insight {
+	if f == nil || len(steps) < 2 || steps[0].Visitors == 0 {
+		return nil
+	}
+	worst := 0
+	for i := 1; i < len(steps); i++ {
+		if steps[i-1].Visitors > 0 && (worst == 0 || steps[i].DropOff > steps[worst].DropOff) {
+			worst = i
+		}
+	}
+	if worst == 0 || steps[worst].DropOff <= 0 {
+		return nil
+	}
+	return &insight{
+		Tag: "Funnel",
+		Text: fmt.Sprintf("%.1f%% of visitors leave between %s and %s, the biggest drop in %s.",
+			steps[worst].DropOff, steps[worst-1].Name, steps[worst].Name, f.Name),
+		Link:   "#funnel",
+		Action: "View funnel",
+	}
+}
+
+// slowPagesInsight names the busiest pages whose LCP is not good.
+func slowPagesInsight(pages []store.PageVitals) *insight {
+	var slow []store.PageVitals
+	for _, p := range pages {
+		if v := p.P75["lcp"]; v != nil && vitalRating("lcp", *v) != "good" {
+			slow = append(slow, p)
+		}
+	}
+	if len(slow) == 0 {
+		return nil
+	}
+	sort.SliceStable(slow, func(i, j int) bool { return *slow[i].P75["lcp"] > *slow[j].P75["lcp"] })
+	text := fmt.Sprintf("%s loads slowly: its LCP is %s.", slow[0].Path, formatVital("lcp", *slow[0].P75["lcp"]))
+	if len(slow) > 1 {
+		text = fmt.Sprintf("%d pages load slowly. The slowest is %s, with an LCP of %s.", len(slow), slow[0].Path, formatVital("lcp", *slow[0].P75["lcp"]))
+	}
+	return &insight{Tag: "Performance", Text: text, Link: "#performance", Action: "View pages"}
+}
+
+// vitalsNote sums up the web vitals tiles in a few words.
+func vitalsNote(vitals map[string]store.VitalStat) string {
+	measured, good := 0, 0
+	for _, m := range vitalInfo {
+		if st := vitals[m.Key]; st.Samples > 0 {
+			measured++
+			if vitalRating(m.Key, st.P75) == "good" {
+				good++
+			}
+		}
+	}
+	switch {
+	case measured == 0:
+		return ""
+	case good == measured:
+		return "all pass"
+	default:
+		return fmt.Sprintf("%d of %d need attention", measured-good, measured)
+	}
 }
