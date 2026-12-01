@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
@@ -127,7 +128,55 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newKey s
 		"APIKeys":              keys,
 		"NewKey":               newKey,
 		"ExampleDomain":        example,
+		"ChartStyles":          chartStyles,
+		"ChartStyle":           s.chartStyle(r.Context(), st),
+		"Saved":                r.URL.Query().Has("saved"),
 	})
+}
+
+// ---- how the dashboard draws its chart ----
+
+type chartStyleOpt struct{ Key, Label, Desc string }
+
+// chartStyles are the ways the dashboard can draw its main chart. The first
+// is the default.
+var chartStyles = []chartStyleOpt{
+	{"dots", "Dot matrix", "A column of LEDs per day, the previous period as a dash at its level."},
+	{"trace", "Phosphor trace", "One thin line on a faint grid, the previous period as a dim dashed line."},
+	{"needles", "Needles", "A hairline per day with a lit tip, the previous period as a ring."},
+}
+
+const chartStyleKey = "chart_style"
+
+// chartStyle returns the chart style picked on the settings page, or the
+// default when none is or the stored one is no longer offered.
+func (s *Server) chartStyle(ctx context.Context, st *store.Store) string {
+	v, err := st.Setting(ctx, chartStyleKey)
+	if err == nil {
+		for _, c := range chartStyles {
+			if c.Key == v {
+				return v
+			}
+		}
+	}
+	return chartStyles[0].Key
+}
+
+func (s *Server) setChartStyle(w http.ResponseWriter, r *http.Request) {
+	v := r.PostFormValue("chart")
+	ok := false
+	for _, c := range chartStyles {
+		ok = ok || c.Key == v
+	}
+	if !ok {
+		http.Error(w, "unknown chart style", http.StatusBadRequest)
+		return
+	}
+	if err := s.store(r).SetSetting(r.Context(), chartStyleKey, v); err != nil {
+		serverError(w, err)
+		return
+	}
+	http.Redirect(w, r, "/settings?saved=chart#display", http.StatusSeeOther)
 }
 
 func (s *Server) addAPIKey(w http.ResponseWriter, r *http.Request) {

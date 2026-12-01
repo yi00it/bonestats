@@ -538,3 +538,31 @@ func TestNavLinks(t *testing.T) {
 		t.Error("extra nav link missing")
 	}
 }
+
+func TestChartStyle(t *testing.T) {
+	s, h := testServer(t)
+	c := sessionCookie(t, post(h, "/login", "password="+url.QueryEscape("correct horse")))
+	addSite(t, s, "example.com")
+	get := func(path string) string {
+		r := httptest.NewRequest("GET", path, nil)
+		r.AddCookie(c)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	if body := get("/?site=example.com"); !strings.Contains(body, `data-style="dots"`) {
+		t.Error("default chart style is not dots")
+	}
+	if w := post(h, "/settings/chart", "chart=needles", c); w.Code != http.StatusSeeOther {
+		t.Fatalf("saving the chart style: status %d", w.Code)
+	}
+	if body := get("/?site=example.com"); !strings.Contains(body, `data-style="needles"`) {
+		t.Error("saved chart style not used")
+	}
+	if body := get("/settings"); !strings.Contains(body, `value="needles" checked`) {
+		t.Error("settings page doesn't show the saved style")
+	}
+	if w := post(h, "/settings/chart", "chart=pie", c); w.Code != http.StatusBadRequest {
+		t.Errorf("unknown chart style: status %d", w.Code)
+	}
+}

@@ -64,12 +64,18 @@ function niceMax(v) {
   return ([1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(function (s) { return f <= s; })) * p;
 }
 
-// The main chart: one column of LEDs per time bucket on a dot-matrix
-// panel. The comparison period shows as a dash at its level.
+// The main chart, in the style picked on the settings page:
+//   dots     one column of LEDs per time bucket on a dot-matrix panel, the
+//            comparison period as a dash at its level;
+//   trace    one thin line on a faint graticule, the comparison period as a
+//            dim dashed line;
+//   needles  a hairline per bucket with a lit tip, the comparison period as
+//            a ring at its level.
+// Glows are kept faint on the light background, where they would smear.
 function chart() {
   var el = document.getElementById("chart"), raw = document.getElementById("chart-data");
   if (!el || !raw) return;
-  var cfg = JSON.parse(raw.textContent);
+  var cfg = JSON.parse(raw.textContent), style = el.dataset.style || "dots";
   var fmtTime = {
     hour: function (d) { return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + " · " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); },
     day: function (d) { return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", year: "numeric" }); },
@@ -82,7 +88,8 @@ function chart() {
     week: function (d) { return d.toLocaleDateString([], { month: "short", day: "numeric" }); },
     month: function (d) { return d.toLocaleDateString([], { month: "short" }); }
   }[cfg.interval];
-  var col = { off: cssVar("--off-2"), led: cssVar("--led"), lit: cssVar("--lit"), ring: cssVar("--ink-2"), muted: cssVar("--muted") };
+  var col = { off: cssVar("--off-2"), led: cssVar("--led"), lit: cssVar("--lit"), ring: cssVar("--ink-2"), muted: cssVar("--muted"), grid: cssVar("--off-2"), panel: cssVar("--panel") };
+  var bg = hex(cssVar("--bg")), dark = bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 < 128, glow = dark ? 1 : 0.25;
   var font = "500 10px " + cssVar("--mono");
   var cur = cfg.cur || [], prev = cfg.prev, n = cur.length;
   var all = cur.concat(prev || []);
@@ -108,15 +115,87 @@ function chart() {
     var pitch = Math.max(4, Math.min(7, cw)), across = Math.max(1, Math.floor(cw * 0.62 / pitch));
     var rows = Math.max(4, Math.floor(ph / pitch));
     geo = { w: w, h: h, pw: pw, ph: ph, cw: cw, pitch: pitch, across: across, rows: rows, r: pitch * 0.34, y0: T + ph - (ph - rows * pitch) / 2 - pitch / 2 };
-    if (scale) scale.textContent = cfg.kind === "number" && max / rows >= 1 ? "1 dot = " + formatValue("number", max / rows) : "";
+    if (scale) scale.textContent = style === "dots" && cfg.kind === "number" && max / rows >= 1 ? "1 dot = " + formatValue("number", max / rows) : "";
   }
   function level(v) { return v == null ? 0 : Math.round(Math.min(1, v / max) * geo.rows); }
   function dot(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fillStyle = fill; ctx.fill(); }
+  // For the trace and the needles: a bucket's centre and a value's height.
+  function xAt(i) { return L + geo.cw * i + geo.cw / 2; }
+  function yAt(v) { return T + geo.ph * (1 - Math.min(1, (v || 0) / max)); }
+  // The top of a bucket's mark, for the peak label and the tooltip.
+  function topAt(i) { return style === "dots" ? geo.y0 - level(cur[i]) * geo.pitch : yAt(cur[i]); }
+  function line(vals, k) {
+    ctx.beginPath();
+    for (var i = 0; i < n; i++) {
+      var x = xAt(i), y = yAt(vals[i] * k);
+      if (!i) { ctx.moveTo(x, y); continue; }
+      var x0 = xAt(i - 1), y0 = yAt(vals[i - 1] * k), h = (x - x0) / 2;
+      if (n > 120) ctx.lineTo(x, y); else ctx.bezierCurveTo(x0 + h, y0, x - h, y, x, y);
+    }
+  }
+
+  function drawTrace(g, k) {
+    // The graticule: dotted hairlines at ten columns and four rows.
+    ctx.fillStyle = col.grid;
+    for (var gy = 0; gy <= 4; gy++) {
+      var yy = Math.round(T + g.ph * gy / 4);
+      for (var xx = L; xx <= g.w - R; xx += 6) ctx.fillRect(xx, yy, 1.2, 1.2);
+    }
+    for (var gx = 0; gx <= 10; gx++) {
+      var xg = Math.round(L + g.pw * gx / 10);
+      for (var yg = T; yg <= T + g.ph; yg += 6) ctx.fillRect(xg, yg, 1.2, 1.2);
+    }
+    ctx.save();
+    ctx.lineJoin = ctx.lineCap = "round";
+    if (prev) {
+      line(prev, k); ctx.setLineDash([2, 4]); ctx.lineWidth = 1.5;
+      ctx.strokeStyle = mix(col.panel, col.ring, 0.6); ctx.stroke(); ctx.setLineDash([]);
+    }
+    line(cur, k); ctx.lineWidth = 2; ctx.strokeStyle = col.led;
+    ctx.shadowColor = col.led; ctx.shadowBlur = 12 * glow; ctx.stroke();
+    ctx.restore();
+    if (hover >= 0) {
+      var hx = Math.round(xAt(hover)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(hx, T); ctx.lineTo(hx, T + g.ph); ctx.lineWidth = 1; ctx.strokeStyle = mix(col.panel, col.led, 0.5); ctx.stroke();
+      if (prev) dot(hx, yAt(prev[hover]), 3, col.ring);
+      ctx.shadowColor = col.led; ctx.shadowBlur = 10 * glow;
+      dot(hx, yAt(cur[hover]), 4.5, col.led);
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  function drawNeedles(g, k) {
+    var base = T + g.ph;
+    ctx.beginPath(); ctx.moveTo(L, Math.round(base) + 0.5); ctx.lineTo(g.w - R, Math.round(base) + 0.5);
+    ctx.lineWidth = 1; ctx.strokeStyle = col.grid; ctx.stroke();
+    var tipR = Math.max(1.5, Math.min(3.2, g.cw * 0.22));
+    for (var i = 0; i < n; i++) {
+      var x = Math.round(xAt(i)) + 0.5, y = yAt(cur[i] * k), on = i === hover, dim = hover >= 0 && !on;
+      if (cur[i] > 0) {
+        var grad = ctx.createLinearGradient(0, y, 0, base);
+        grad.addColorStop(0, dim ? mix(col.panel, col.led, 0.35) : col.led);
+        grad.addColorStop(1, mix(col.panel, col.led, dim ? 0.05 : 0.15));
+        ctx.beginPath(); ctx.moveTo(x, base); ctx.lineTo(x, y); ctx.lineWidth = on ? 2 : 1.5; ctx.strokeStyle = grad; ctx.stroke();
+      }
+      if (prev && prev[i] > 0 && k >= 1) {
+        ctx.beginPath(); ctx.arc(x, yAt(prev[i]), tipR + 0.4, 0, 6.2832);
+        ctx.lineWidth = 1.3; ctx.strokeStyle = mix(col.panel, col.ring, dim ? 0.3 : 0.75); ctx.stroke();
+      }
+      if (cur[i] > 0) {
+        if (!dim) { ctx.shadowColor = col.led; ctx.shadowBlur = (on ? 14 : 7) * glow; }
+        dot(x, y, on ? tipR + 1.3 : tipR, dim ? mix(col.panel, col.led, 0.45) : col.led);
+        ctx.shadowBlur = 0;
+      }
+    }
+  }
 
   function draw(now) {
     var g = geo, t = start == null ? 1 : (now - start) / 1100;
     ctx.clearRect(0, 0, g.w, g.h);
-    for (var i = 0; i < n; i++) {
+    var k = 1 - Math.pow(1 - Math.min(1, t), 3);
+    if (style === "trace") drawTrace(g, k);
+    else if (style === "needles") drawNeedles(g, k);
+    else for (var i = 0; i < n; i++) {
       var lit = level(cur[i]), pl = prev ? level(prev[i]) : -1;
       // Columns rise one after another on first draw.
       var p = Math.max(0, Math.min(1, t * 1.7 - (i / Math.max(n - 1, 1)) * 0.7));
@@ -127,7 +206,7 @@ function chart() {
         for (var row = 0; row < g.rows; row++) {
           var y = g.y0 - row * g.pitch, on = row < show;
           var fill = on ? (active ? col.lit : col.led) : (active ? mix(col.off, col.muted, 0.35) : col.off);
-          if (on && row === show - 1 && !active) { ctx.shadowColor = col.led; ctx.shadowBlur = 8; }
+          if (on && row === show - 1 && !active) { ctx.shadowColor = col.led; ctx.shadowBlur = 8 * glow; }
           dot(x, y, g.r, fill);
           ctx.shadowBlur = 0;
         }
@@ -140,9 +219,9 @@ function chart() {
     }
     // The highest column carries its value.
     if (t >= 1 && n > 1 && cur[peak] > 0 && hover < 0) {
-      var px = L + g.cw * peak + g.cw / 2, top = g.y0 - level(cur[peak]) * g.pitch;
+      var px = L + g.cw * peak + g.cw / 2, top = topAt(peak) - (style === "dots" ? 0 : 6);
       ctx.font = "600 11px " + cssVar("--mono"); ctx.fillStyle = col.lit; ctx.textBaseline = "middle";
-      var text = formatValue(cfg.kind, cur[peak]), side = g.cw * 0.31 + 10;
+      var text = formatValue(cfg.kind, cur[peak]), side = style === "dots" ? g.cw * 0.31 + 10 : 12;
       if (top > 22) { ctx.textAlign = "center"; ctx.fillText(text, Math.min(Math.max(px, L + 20), g.w - 24), top - 6); }
       else if (px + side + ctx.measureText(text).width < g.w) { ctx.textAlign = "left"; ctx.fillText(text, px + side, T + 10); }
       else { ctx.textAlign = "right"; ctx.fillText(text, px - side, T + 10); }
@@ -151,7 +230,7 @@ function chart() {
     ctx.font = font; ctx.fillStyle = col.muted; ctx.textAlign = "right"; ctx.textBaseline = "middle";
     [0, 0.5, 1].forEach(function (f) {
       var row = Math.max(0, Math.round(f * g.rows) - 1);
-      ctx.fillText(formatValue(cfg.kind, f * max), L - 12, g.y0 - row * g.pitch);
+      ctx.fillText(formatValue(cfg.kind, f * max), L - 12, style === "dots" ? g.y0 - row * g.pitch : yAt(f * max));
     });
     ctx.textAlign = "center"; ctx.textBaseline = "top";
     var every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(g.pw / 90))));
@@ -179,7 +258,7 @@ function chart() {
     spans[0].textContent = cfg.label;
     if (spans[1]) spans[1].textContent = cfg.prevLabel;
     var x = L + geo.cw * i + geo.cw / 2, w = tip.offsetWidth;
-    var top = Math.max(0, geo.y0 - level(c) * geo.pitch - tip.offsetHeight - 14);
+    var top = Math.max(0, topAt(i) - tip.offsetHeight - 14);
     var left = x + 16 + w > geo.w ? x - 16 - w : x + 16;
     tip.style.transform = "translate(" + Math.max(0, left) + "px," + top + "px)";
     tip.classList.add("on");
@@ -312,6 +391,39 @@ document.addEventListener("change", function (e) {
   panel.classList.add("enter");
 });
 
+// The brief opens as a dialog from the toolbar. Its link blinks until the
+// brief has been opened today, and again when what stands out changes.
+function briefSeen() {
+  var d = document.getElementById("brief");
+  if (!d) return null;
+  var t = new Date(), day = t.getFullYear() + "-" + (t.getMonth() + 1) + "-" + t.getDate();
+  return { key: "bs-brief:" + d.dataset.site, val: day + "|" + d.dataset.sig };
+}
+function briefMark() {
+  var s = briefSeen(), a = document.querySelector("[data-brief-open]");
+  if (!s || !a) return;
+  var seen = null;
+  try { seen = localStorage.getItem(s.key); } catch (e) {}
+  a.classList.toggle("unread", seen !== s.val);
+}
+document.addEventListener("click", function (e) {
+  var a = e.target.closest && e.target.closest("[data-brief-open]"), d = document.getElementById("brief");
+  if (!a || !d || !d.showModal) return;
+  e.preventDefault();
+  d.showModal();
+  var s = briefSeen();
+  try { localStorage.setItem(s.key, s.val); } catch (e) {}
+  briefMark();
+});
+// A click on the backdrop closes it.
+document.addEventListener("click", function (e) {
+  if (e.target.id === "brief" && e.target.open) {
+    var r = e.target.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close();
+  }
+});
+briefMark();
+
 countryNames(document);
 document.querySelectorAll("[data-tween]").forEach(function (el) { scramble(el, el.textContent); });
 var stopMap = map(), stopChart;
@@ -338,7 +450,7 @@ document.addEventListener("bs-theme", function () {
 
   function interacting() {
     var a = document.activeElement;
-    return main.querySelector("details[open]") || (a && main.contains(a) && a.matches("select, textarea, input:not([type=radio])"));
+    return main.querySelector("details[open], dialog[open]") || (a && main.contains(a) && a.matches("select, textarea, input:not([type=radio])"));
   }
 
   function refresh() {
@@ -372,6 +484,7 @@ document.addEventListener("bs-theme", function () {
         checked.forEach(function (id) { var r = document.getElementById(id); if (r) r.checked = true; });
         countryNames(main);
         bindForms(main);
+        briefMark();
         main.querySelectorAll("[data-tween]").forEach(function (el) {
           var old = before[el.dataset.tween];
           if (old == null || old === el.textContent) return;
