@@ -62,11 +62,11 @@ func TestImportPage(t *testing.T) {
 
 	day := time.Now().AddDate(0, 0, -3).Format(dateLayout)
 	w := upload(h, base+"/import", "plausible", plausibleExport(day), c)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Imported 1500 visits") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Imported 1,500 visits") {
 		t.Fatalf("upload: %d: %s", w.Code, w.Body)
 	}
 	body := get("/?site=example.com").Body.String()
-	if !strings.Contains(body, "/imported-page") || !strings.Contains(body, "1234") {
+	if !strings.Contains(body, "/imported-page") || !strings.Contains(body, "1,234") {
 		t.Error("dashboard lacks the imported data")
 	}
 	filtered := get("/?site=example.com&f=" + url.QueryEscape("country|is|DE")).Body.String()

@@ -370,30 +370,19 @@ func errorCode(err error) string {
 // ---- template helpers ----
 
 var funcs = template.FuncMap{
-	"num":   formatNum,
-	"pct":   func(f float64) string { return strconv.FormatFloat(f, 'f', 0, 64) + "%" },
-	"pct1":  func(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) + "%" },
-	"float": func(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) },
-	"dur":   formatDur,
-	"vital": func(key string, v float64) string {
-		if metaFor(key).Unitless {
-			return strconv.FormatFloat(v, 'f', 3, 64)
+	"num":    formatNum,
+	"pct":    func(f float64) string { return strconv.FormatFloat(f, 'f', 0, 64) + "%" },
+	"pct1":   func(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) + "%" },
+	"float":  func(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) },
+	"dur":    formatDur,
+	"vital":  formatVital,
+	"rating": vitalRating,
+	// share is a row's part of all visitors, for the breakdown tables.
+	"share": func(v, total int64) string {
+		if total <= 0 {
+			return "–"
 		}
-		if v >= 1000 {
-			return strconv.FormatFloat(v/1000, 'f', 2, 64) + " s"
-		}
-		return strconv.FormatFloat(math.Round(v), 'f', 0, 64) + " ms"
-	},
-	"rating": func(key string, v float64) string {
-		m := metaFor(key)
-		switch {
-		case v <= m.Good:
-			return "good"
-		case v <= m.Poor:
-			return "ni"
-		default:
-			return "poor"
-		}
+		return strconv.FormatFloat(float64(v)/float64(total)*100, 'f', 1, 64) + "%"
 	},
 	"vitalPos": vitalPos,
 	"deref":    func(p *float64) float64 { return *p },
@@ -407,6 +396,28 @@ var funcs = template.FuncMap{
 	},
 }
 
+func formatVital(key string, v float64) string {
+	if metaFor(key).Unitless {
+		return strconv.FormatFloat(v, 'f', 3, 64)
+	}
+	if v >= 1000 {
+		return strconv.FormatFloat(v/1000, 'f', 2, 64) + " s"
+	}
+	return strconv.FormatFloat(math.Round(v), 'f', 0, 64) + " ms"
+}
+
+func vitalRating(key string, v float64) string {
+	m := metaFor(key)
+	switch {
+	case v <= m.Good:
+		return "good"
+	case v <= m.Poor:
+		return "ni"
+	default:
+		return "poor"
+	}
+}
+
 func formatNum(n int64) string {
 	f := float64(n)
 	switch {
@@ -415,7 +426,11 @@ func formatNum(n int64) string {
 	case f >= 1e4:
 		return strconv.FormatFloat(f/1e3, 'f', 1, 64) + "k"
 	default:
-		return strconv.FormatInt(n, 10)
+		s := strconv.FormatInt(n, 10)
+		if n >= 1000 {
+			s = s[:len(s)-3] + "," + s[len(s)-3:]
+		}
+		return s
 	}
 }
 

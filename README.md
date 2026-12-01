@@ -19,7 +19,7 @@
 
 ![The bonestats dashboard in light mode](docs/dashboard.png)
 
-bonestats runs as a single Go binary with one SQLite file. Its tracking script is about 1.5 KB gzipped, smaller than Plausible's, and also measures Core Web Vitals, scroll depth and time on page. The dashboard looks like an instrument panel: dot-matrix display type, LED-style meters and a single signal-red accent, in a light and a dark theme.
+bonestats runs as a single Go binary with one SQLite file. Its tracking script is about 1.5 KB gzipped, smaller than Plausible's, and also measures Core Web Vitals, scroll depth and time on page. The dashboard looks like an instrument panel: dot-matrix display type, an LED chart and a single signal-red accent, in a light and a dark theme.
 
 ## Install with Docker
 
@@ -71,6 +71,7 @@ Custom events, with optional properties and revenue: `bonestats("purchase", {pla
 
 ![Pages, sources and locations](docs/breakdowns.png)
 
+- **The period in a sentence:** a headline says how many visitors came and how that compares, and "What stands out" points at a spike day, the funnel step that loses the most visitors and pages that load slowly.
 - **Metrics:** unique visitors, visits, pageviews, views per visit, bounce rate and visit duration. Each is compared with the previous period or the previous year, and you can click any of them to chart it.
 - **Date ranges:** today, yesterday, 7/28/30/91 days, month to date, last month, year to date, 12 months, all time and custom.
 - **Filters:** click any row (a page, source, country, browser…) to filter the whole dashboard, or use **+ Filter** for "is", "is not" and "contains". Filters live in the URL, so every view can be bookmarked.
