@@ -12,7 +12,13 @@ import (
 func TestChannelAndSource(t *testing.T) {
 	cases := []struct{ ref, src, med, channel, source string }{
 		{"google.com.tr", "", "", "Organic Search", "Google"},
-		{"com.google.android.googlequicksearchbox", "", "", "Organic Search", "Google"},
+		{"com.google.android.googlequicksearchbox", "", "", "Organic Search", "Google App"},
+		{"com.google.android.youtube", "", "", "Organic Video", "YouTube"},
+		{"com.google.android.apps.magazines", "", "", "Referral", "Google News"},
+		{"com.google.android.apps.messaging", "", "", "Referral", "com.google.android.apps.messaging"},
+		{"org.telegram.messenger", "", "", "Organic Social", "Telegram"},
+		{"line.me", "", "", "Organic Social", "LINE"},
+		{"snapchat.com", "", "", "Organic Social", "Snapchat"},
 		{"mail.google.com", "", "", "Email", "Gmail"},
 		{"com.google.android.gm", "", "", "Email", "Gmail"},
 		{"mail.yandex.com.tr", "", "", "Email", "mail.yandex.com.tr"},

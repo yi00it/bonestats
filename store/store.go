@@ -32,7 +32,7 @@ const SessionTimeout = 30 * time.Minute
 // the browser reports any time on it; their visits are kept but never shown.
 const MinEngaged = time.Second
 
-const schemaVersion = 9
+const schemaVersion = 10
 
 // Store uses four pools: db, the single writer; sdb, read-only connections
 // for the snapshots queries hold while they run; rdb, read-only connections
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	device          TEXT NOT NULL DEFAULT '',
 	screen          TEXT NOT NULL DEFAULT '', -- width bucket
 	human           INTEGER NOT NULL DEFAULT 0, -- 1 once a page was visible for MinEngaged
+	bot             INTEGER NOT NULL DEFAULT 0, -- 1 once it was found in a burst of bots: never human again
 	engaged         INTEGER NOT NULL DEFAULT 0, -- visible time on all pages of the visit in ms
 	import_id       INTEGER                     -- set for visits imported from another tool
 );
@@ -392,6 +393,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	// sessions.bot came with v10.
+	if err := s.addColumn(ctx, "sessions", "bot", `INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
 	// shares came with v6, its password column with v7.
@@ -914,14 +919,27 @@ func (s *Store) RecordLeave(ctx context.Context, l Leave) (bool, error) {
 		WHERE id = ?3`, l.Scroll, l.Engaged, eventID); err != nil {
 		return false, err
 	}
-	var human bool
+	var wasHuman, human bool
+	if err := tx.QueryRowContext(ctx, `SELECT human FROM sessions WHERE id = ?`, sessionID).Scan(&wasHuman); err != nil {
+		return false, err
+	}
 	if err := tx.QueryRowContext(ctx, `
 		UPDATE sessions SET engaged = engaged + ?,
 			last_seen = CASE WHEN last_seen >= ? THEN MAX(last_seen, ?) ELSE last_seen END,
-			human = human OR EXISTS (SELECT 1 FROM events WHERE id = ? AND engaged >= ?)
+			human = NOT bot AND (human OR EXISTS (SELECT 1 FROM events WHERE id = ? AND engaged >= ?))
 		WHERE id = ? RETURNING human`,
 		engaged, now-int64(SessionTimeout.Seconds()), now, eventID, MinEngaged.Milliseconds(), sessionID).Scan(&human); err != nil {
 		return false, err
+	}
+	changed := []int64{sessionID}
+	if human && !wasHuman {
+		burst, err := markBurst(ctx, tx, l.SiteID, sessionID)
+		if err != nil {
+			return false, err
+		}
+		if len(burst) > 0 {
+			human, changed = false, burst
+		}
 	}
 	// Vitals only count for a page load that belongs to a counted visit. A
 	// later report of the same load replaces the values it measured again.
@@ -934,7 +952,7 @@ func (s *Store) RecordLeave(ctx context.Context, l Leave) (bool, error) {
 			return false, err
 		}
 	}
-	return human, s.hot.committed(tx, l.SiteID, sessionID)
+	return human, s.hot.committed(tx, l.SiteID, changed...)
 }
 
 // Vitals are a page load's Core Web Vitals: milliseconds, CLS unitless. nil

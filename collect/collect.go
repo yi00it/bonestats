@@ -389,6 +389,9 @@ func (c *Collector) handle(ctx context.Context, j job) error {
 	if os == "macOS" && p.Touch > 1 {
 		os = "iOS" // an iPad asking for desktop sites calls itself a Mac
 	}
+	if refHost == "" && strings.TrimSpace(p.Source) == "" {
+		refHost = appSources[browser]
+	}
 	loc := c.Geo.Lookup(ip)
 	// An ad click ID in the URL marks a paid visit even without UTM tags.
 	chSource, chMedium := limit(p.Source, 100), limit(p.Medium, 100)
