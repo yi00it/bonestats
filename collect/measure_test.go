@@ -81,6 +81,22 @@ func TestDevicesAndVersions(t *testing.T) {
 	if got := parseBrowser(instagram); got != "Instagram" {
 		t.Errorf("browser = %q, want Instagram", got)
 	}
+	for ua, want := range map[string]string{
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/392.0.812345 Mobile/15E148 Safari/604.1":                            "Google App 392",
+		"Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/142.0.0.0 Mobile Safari/537.36 GSA/16.40.37.29.arm64": "Google App 16",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [LinkedInApp]/9.31.1":                                     "LinkedIn",
+		"Mozilla/5.0 (Linux; Android 14; SM-S918B; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/142.0.0.0 Mobile Safari/537.36 Line/14.19.1":                    "LINE",
+		// Safari itself, without the Google app's GSA token.
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari/604.1": "Safari",
+	} {
+		got := parseBrowser(ua)
+		if v := browserVersion(ua, got); v != "" {
+			got = v
+		}
+		if got != want {
+			t.Errorf("browser of %.60q = %q, want %q", ua, got, want)
+		}
+	}
 	if got := parseBrowser(cubot); got != "Facebook" {
 		t.Errorf("browser = %q, want Facebook", got)
 	}
@@ -175,6 +191,27 @@ func TestVisitAttributes(t *testing.T) {
 	}
 	if got := s.labels("os"); !got["iOS"] || got["macOS"] {
 		t.Errorf("os = %v", got)
+	}
+}
+
+// A page opened in an app's own browser came from that app, even when the
+// app sends no referrer; a referrer or UTM source still wins.
+func TestAppBrowsersAreSources(t *testing.T) {
+	s := newTestSite(t)
+	const (
+		googleApp = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/392.0.812345 Mobile/15E148 Safari/604.1"
+		instagram = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22F76 Instagram 385.0.0 (iPhone16,1; iOS 18_5; tr_TR)"
+	)
+	s.read("203.0.113.1", googleApp, `{"d":"example.com","n":"pageview","p":"/","w":390,"t":5}`)
+	s.read("203.0.113.2", instagram, `{"d":"example.com","n":"pageview","p":"/","w":390,"t":5}`)
+	s.read("203.0.113.3", instagram, `{"d":"example.com","n":"pageview","p":"/","w":390,"t":5,"source":"story"}`)
+	s.read("203.0.113.4", googleApp, `{"d":"example.com","n":"pageview","p":"/","w":390,"t":5,"r":"https://www.bing.com/"}`)
+
+	if got := s.labels("source"); len(got) != 4 || !got["Google App"] || !got["Instagram"] || !got["story"] || !got["Bing"] {
+		t.Errorf("sources = %v", got)
+	}
+	if got := s.labels("channel"); got["Direct"] || !got["Organic Search"] || !got["Organic Social"] {
+		t.Errorf("channels = %v", got)
 	}
 }
 

@@ -26,6 +26,17 @@ func parseBrowser(ua string) string {
 		return "Facebook"
 	case strings.Contains(ua, "musical_ly"), strings.Contains(ua, "BytedanceWebview"), strings.Contains(ua, "TikTok"):
 		return "TikTok"
+	case strings.Contains(ua, "LinkedInApp"):
+		return "LinkedIn"
+	case strings.Contains(ua, "Snapchat"):
+		return "Snapchat"
+	case strings.Contains(ua, "Pinterest"):
+		return "Pinterest"
+	case strings.Contains(ua, " Line/"):
+		return "LINE"
+	// The Google app: its search and its Discover feed.
+	case strings.Contains(ua, " GSA/"):
+		return "Google App"
 	case strings.Contains(ua, "DuckDuckGo/"), strings.Contains(ua, "Ddg/"):
 		return "DuckDuckGo"
 	case strings.Contains(ua, "Edg/"), strings.Contains(ua, "EdgA/"), strings.Contains(ua, "EdgiOS/"):
@@ -47,6 +58,15 @@ func parseBrowser(ua string) string {
 	default:
 		return "Other"
 	}
+}
+
+// appSources gives the apps that parseBrowser knows the referring host
+// their links count as when the browser sends no referrer: a page that opens
+// in an app's own browser was opened from that app.
+var appSources = map[string]string{
+	"Instagram": "instagram.com", "Facebook": "facebook.com", "TikTok": "tiktok.com",
+	"LinkedIn": "linkedin.com", "Snapchat": "snapchat.com", "Pinterest": "pinterest.com", "LINE": "line.me",
+	"Google App": "com.google.android.googlequicksearchbox",
 }
 
 func parseOS(ua string) string {
@@ -105,6 +125,7 @@ var (
 		"Firefox":          regexp.MustCompile(`(?:Firefox|FxiOS)/(\d+)`),
 		"Chrome":           regexp.MustCompile(`(?:Chrome|CriOS)/(\d+)`),
 		"Safari":           regexp.MustCompile(`Version/(\d+)`),
+		"Google App":       regexp.MustCompile(`GSA/(\d+)`),
 	}
 	androidRe = regexp.MustCompile(`Android (\d+)`)
 	iosRe     = regexp.MustCompile(`OS (\d+)_`)

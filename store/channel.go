@@ -62,14 +62,21 @@ var ClickIDs = map[string]string{
 var paidMedium = regexp.MustCompile(`^(.*cp.*|ppc|retargeting|paid.*)$`)
 
 var (
-	searchEngines  = []string{"google", "bing", "duckduckgo", "yahoo", "yandex", "ya.ru", "ecosia", "baidu", "qwant", "startpage", "search.brave.com", "kagi", "naver", "seznam", "ask.com", "aol", "com.google.android.googlequicksearchbox"}
-	socialNetworks = []string{"facebook", "fb", "instagram", "twitter", "x.com", "t.co", "linkedin", "lnkd.in", "reddit", "news.ycombinator.com", "mastodon", "mastodon.social", "threads.net", "threads.com", "bsky.app", "pinterest", "tiktok", "snapchat", "tumblr", "quora", "discord", "telegram", "t.me", "whatsapp", "vk.com", "weibo", "lemmy"}
+	searchEngines  = []string{"google", "bing", "duckduckgo", "yahoo", "yandex", "ya.ru", "ecosia", "baidu", "qwant", "startpage", "search.brave.com", "kagi", "naver", "seznam", "ask.com", "aol", googleApp}
+	socialNetworks = []string{"facebook", "fb", "instagram", "twitter", "x.com", "t.co", "linkedin", "lnkd.in", "reddit", "news.ycombinator.com", "mastodon", "mastodon.social", "threads.net", "threads.com", "bsky.app", "pinterest", "tiktok", "snapchat", "tumblr", "quora", "discord", "telegram", "t.me", "whatsapp", "vk.com", "weibo", "lemmy", "line.me"}
 	videoSites     = []string{"youtube", "youtu.be", "vimeo", "twitch", "dailymotion"}
 	aiAssistants   = []string{"chatgpt.com", "chat.openai.com", "openai", "perplexity", "claude.ai", "gemini.google.com", "bard.google.com", "copilot.microsoft.com", "you.com", "deepseek", "chat.mistral.ai", "grok.com", "meta.ai", "phind", "poe.com"}
 
 	// Subdomains of a search engine that are not its search.
 	notSearch = []string{"news.", "docs.", "drive.", "accounts.", "translate.", "classroom.", "meet.", "calendar.", "sites.", "groups.", "play.", "support.", "colab.", "keep.", "chat.", "maps.", "finance.", "sports.", "360."}
 	mailHosts = []string{"mail.", "webmail.", "email.", "outlook.", "com.google.android.gm", "com.microsoft.office.outlook", "com.yahoo.mobile.client.android.mail", "ru.yandex.mail"}
+)
+
+// The Google app's Android package, its referrer host. Its links come from
+// its search and from its Discover feed, which no referrer tells apart.
+const (
+	googleAndroid = "com.google.android."
+	googleApp     = googleAndroid + "googlequicksearchbox"
 )
 
 // isSource reports whether src (a host like "www.google.co.uk" or a utm_source
@@ -86,6 +93,11 @@ func isSource(src string, names []string) bool {
 
 func isSearch(src string) bool {
 	if !isSource(src, searchEngines) {
+		return false
+	}
+	// Of Google's Android apps (android-app:// referrers), only the Google
+	// app searches: YouTube, Google News or Messages are not search.
+	if strings.HasPrefix(src, googleAndroid) && src != googleApp {
 		return false
 	}
 	for _, p := range notSearch {
@@ -112,7 +124,8 @@ func isMail(src string) bool {
 // only goes to its search, not to its mail or other products.
 var (
 	siteNames = [][2]string{
-		{"com.google.android.gm", "Gmail"}, {"mail.google.com", "Gmail"},
+		{"com.google.android.gm", "Gmail"}, {"mail.google.com", "Gmail"}, {googleApp, "Google App"},
+		{"com.google.android.apps.magazines", "Google News"},
 		{"gemini.google.com", "Gemini"}, {"bard.google.com", "Gemini"}, {"news.google.com", "Google News"},
 		{"chatgpt.com", "ChatGPT"}, {"chat.openai.com", "ChatGPT"}, {"perplexity", "Perplexity"}, {"claude.ai", "Claude"},
 		{"copilot.microsoft.com", "Copilot"},
@@ -121,9 +134,10 @@ var (
 		{"reddit", "Reddit"}, {"news.ycombinator.com", "Hacker News"}, {"threads.net", "Threads"}, {"threads.com", "Threads"},
 		{"bsky.app", "Bluesky"}, {"pinterest", "Pinterest"}, {"tiktok", "TikTok"}, {"telegram", "Telegram"}, {"t.me", "Telegram"},
 		{"whatsapp", "WhatsApp"}, {"youtube", "YouTube"}, {"youtu.be", "YouTube"},
+		{"snapchat", "Snapchat"}, {"line.me", "LINE"},
 	}
 	searchNames = [][2]string{
-		{"google", "Google"}, {"com.google.android.googlequicksearchbox", "Google"},
+		{"google", "Google"},
 		{"bing", "Bing"}, {"duckduckgo", "DuckDuckGo"}, {"yandex", "Yandex"}, {"ya.ru", "Yandex"}, {"yahoo", "Yahoo"},
 		{"ecosia", "Ecosia"}, {"baidu", "Baidu"}, {"search.brave.com", "Brave"}, {"kagi", "Kagi"}, {"naver", "Naver"},
 	}
