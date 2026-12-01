@@ -1160,6 +1160,22 @@ func (s *Store) Secret(ctx context.Context, key string) ([]byte, error) {
 	return s.Secret(ctx, key)
 }
 
+// Setting returns the value stored under key, or "" when there is none.
+func (s *Store) Setting(ctx context.Context, key string) (string, error) {
+	var v []byte
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return string(v), err
+}
+
+// SetSetting stores value under key, replacing what was there.
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)`, key, []byte(value))
+	return err
+}
+
 // ---- admin logins ----
 
 func (s *Store) AddLogin(ctx context.Context, tokenHash []byte, expires time.Time) error {

@@ -550,6 +550,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, r *http.Request, st *sto
 		"VitalsNote":      vitalsNote(vitals),
 		"Current":         current,
 		"Chart":           template.JS(chartJSON), // json.Marshal escapes <, > and &
+		"ChartStyle":      s.chartStyle(ctx, st),
 		"Map":             template.JS(mapJSON),
 		"Pages":           pages,
 		"Sources":         sources,

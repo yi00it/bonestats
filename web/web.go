@@ -146,6 +146,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /sites", s.auth(s.sitesPage))
 	mux.Handle("GET /sites/{id}/settings", s.auth(s.siteSettingsPage))
 	mux.Handle("GET /settings", s.auth(s.settingsPage))
+	mux.Handle("POST /settings/chart", form(s.auth(s.setChartStyle)))
 	mux.Handle("POST /sites", form(s.auth(s.addSite)))
 	mux.Handle("POST /sites/{id}/delete", form(s.auth(s.deleteSite)))
 	mux.Handle("GET /sites/{id}/goals", s.auth(s.goalsPage))
