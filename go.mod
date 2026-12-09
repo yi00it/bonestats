@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/klauspost/compress v1.20.5
 	github.com/oschwald/maxminddb-golang/v2 v2.9.1
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
